@@ -1,6 +1,11 @@
 // The dashboard's behaviour: renders window.RADAR (written by main.ts as data.js beside this
-// folder), filters it, and shows one protocol's record, model working and farm plan on demand.
-// No fetch, no network: everything the page shows was computed by the entry's own program.
+// folder), filters and sorts it, and shows one protocol's record, the model's working —
+// every multiplier, with the sample the multiple was measured from — its signal tags and
+// the farm plan exactly as the program wrote it into the board. No fetch, no network:
+// everything the page shows was computed by the entry's own program.
+//
+// The view is shareable: the hash carries it (#slug=…, #cat=…, #risk=…, #tag=…, #sort=…),
+// which is also how the entry's screenshots were taken.
 
 const R = window.RADAR;
 const watch = new Set(R.watchlist || []);
@@ -18,74 +23,102 @@ function pct(n) {
   const s = n > 0 ? '+' : '';
   return `<span class="${n >= 0 ? 'pos' : 'neg'}">${s}${n.toFixed(1)}%</span>`;
 }
-
-// The farm plan, generated in the page from the row's own record — the same templates the
-// program writes into board.json, so the plan a reader sees is the plan the board carries.
-function capitalFor(tvl) { return tvl >= 1e9 ? 200 : tvl >= 1e8 ? 100 : tvl >= 1e7 ? 60 : 40; }
-function holdFor(age) { return age === null ? 45 : age < 90 ? 75 : age < 365 ? 60 : age < 730 ? 45 : 30; }
-function actionFor(r, capital, chain) {
-  const c = (r.category || '').toLowerCase();
-  if (c.includes('lend') || c.includes('cdp')) return `Supply $${capital} of USDC as collateral in ${r.name} on ${chain} and leave the position untouched. Cost: $${capital} of capital plus about $5 of gas. Time: about 15 minutes.`;
-  if (c.includes('dex') || c.includes('liquidity')) return `Add $${capital} of liquidity to the busiest ${r.name} pool on ${chain} and keep the LP position open. Cost: $${capital} of capital plus about $5 of gas. Time: about 15 minutes.`;
-  if (c.includes('bridge')) return `Bridge $${capital} of USDC to ${chain} through ${r.name} and make one transfer on the far side. Cost: $${capital} of capital plus about $4 of fees. Time: about 20 minutes.`;
-  if (c.includes('staking') || c.includes('restak')) return `Stake $${capital} of the base asset through ${r.name} on ${chain} and keep the receipt token in the same wallet. Cost: $${capital} of capital plus about $3 of gas. Time: about 10 minutes.`;
-  if (c.includes('derivative') || c.includes('perpetual')) return `Deposit $${capital} of USDC as margin on ${r.name} and hold one small position overnight each week. Cost: $${capital} of capital plus about $2 a week in fees. Time: about 15 minutes.`;
-  return `Deposit $${capital} of USDC into ${r.name} on ${chain} and keep the position open. Cost: $${capital} of capital plus about $4 of gas. Time: about 10 minutes.`;
+function chips(tags) {
+  return tags.map((t) => `<span class="chip">${t}</span>`).join(' ');
 }
-function farmPlan(r) {
-  const chain = r.chains.length ? r.chains[0] : 'its main chain';
-  const capital = capitalFor(r.tvl_usd);
-  const hold = holdFor(r.age_days);
-  return [
-    `Open ${r.name}'s app from the link on its official site and connect a fresh wallet that holds only farming funds. Cost: no deposit yet, under $2 of gas for the first approval. Time: about 10 minutes.`,
-    actionFor(r, capital, chain),
-    `Repeat one small interaction every week — a deposit, a swap or a rewards-page check-in — so the wallet shows steady, ordinary use. Cost: about $2 of gas a week. Time: 10 minutes a week.`,
-    `Keep the position open for at least ${hold} days, across at least two weekly snapshots of the protocol's own points or rewards page. Cost: the $${capital} stays deposited. Time: ${hold} days.`,
-    `Before exiting, screenshot the position and write every transaction hash into a farm log, so the whole run can be repeated or unwound. Cost: nothing. Time: about 5 minutes.`,
-  ];
+
+const SORTERS = {
+  value: (a, b) => b.implied_value_usd - a.implied_value_usd || a.rank - b.rank,
+  score: (a, b) => b.score.composite - a.score.composite || a.rank - b.rank,
+  credibility: (a, b) => b.score.credibility - a.score.credibility || a.rank - b.rank,
+  tvl: (a, b) => b.tvl_usd - a.tvl_usd || a.rank - b.rank,
+  growth: (a, b) => (b.change_7d ?? -Infinity) - (a.change_7d ?? -Infinity) || a.rank - b.rank,
+  age: (a, b) => (b.age_days ?? -1) - (a.age_days ?? -1) || a.rank - b.rank,
+  standing: (a, b) => b.category_pct - a.category_pct || a.rank - b.rank,
+};
+
+const EVIDENCE_NOTES = {
+  confirmed: 'the house watchlist’s own rule and all three token fields agree — still a statement about this record, not proof',
+  likely: 'a long, categorised record with no token recorded — probable, not proven',
+  unverified: 'a thin or young record: treat the unlaunched status as unproven',
+};
+
+function bar(label, v) {
+  return `<div class="bar"><span class="bar-label">${label}</span><div class="track"><div class="fill" style="width:${v}%"></div></div><span class="bar-val">${v}</span></div>`;
 }
 
 function showDetail(r) {
   document.querySelectorAll('tbody tr').forEach((tr) => tr.classList.toggle('selected', tr.dataset.slug === r.slug));
   const d = $('detail');
+  const multipleNote =
+    r.multiple_samples > 0
+      ? `measured: the median market cap ÷ TVL of ${r.multiple_samples} trading ${r.category || ''} protocol${r.multiple_samples === 1 ? '' : 's'} in this snapshot`
+      : `the global median of ${R.calibration.sample_size} trading protocols — no trading sample in this category`;
   d.innerHTML = `
     <h2>${r.name}${watch.has(r.slug) ? '<span class="badge">watchlist</span>' : ''}</h2>
-    <div class="sub">${r.slug} · records no token yet</div>
+    <div class="sub">${r.slug} · records no token yet · risk <span class="risk risk-${r.risk_level}">${r.risk_level}</span></div>
+    <div class="chips">${chips(r.tags)}</div>
     <dl>
       <dt>Rank</dt><dd>#${r.rank} of ${R.board_size}</dd>
       <dt>Category</dt><dd>${r.category || '—'}</dd>
       <dt>Chains</dt><dd>${r.chains.join(', ') || '—'}</dd>
       <dt>TVL</dt><dd>${money(r.tvl_usd)}</dd>
-      <dt>7-day change</dt><dd>${r.change_7d === null ? '—' : r.change_7d.toFixed(1) + '%'}</dd>
+      <dt>7-day change</dt><dd>${r.change_7d === null ? 'not reported' : r.change_7d.toFixed(1) + '%'}</dd>
       <dt>Record begins</dt><dd>${r.listed_at || '—'}${r.age_days === null ? '' : ` (${r.age_days} days)`}</dd>
+      <dt>Token evidence</dt><dd><strong>${r.token_evidence}</strong> <span class="note">(${EVIDENCE_NOTES[r.token_evidence]})</span></dd>
       <dt>Implied value</dt><dd><strong>${money(r.implied_value_usd)}</strong></dd>
     </dl>
     <h3>How the model got there</h3>
     <dl>
-      <dt>Category multiple</dt><dd>× ${r.category_multiple}</dd>
-      <dt>Growth</dt><dd>× ${r.growth_multiplier}</dd>
+      <dt>TVL</dt><dd>${money(r.tvl_usd)}</dd>
+      <dt>Category multiple</dt><dd>× ${r.category_multiple} <span class="note">(${multipleNote})</span></dd>
+      <dt>Base value</dt><dd>${money(r.base_value_usd)}</dd>
+      <dt>Growth (log)</dt><dd>× ${r.growth_multiplier}</dd>
       <dt>Maturity</dt><dd>× ${r.maturity_multiplier}</dd>
+      <dt>Standing</dt><dd>× ${r.standing_multiplier} <span class="note">(TVL percentile ${Math.round(r.category_pct * 100)} — ${r.standing_scope === 'category' ? 'its category' : r.standing_scope === 'blended' ? 'category/global blend' : 'across the pre-token field'})</span></dd>
       <dt>Breadth</dt><dd>× ${r.breadth_multiplier}</dd>
+      <dt>Credibility</dt><dd>× ${r.credibility_multiplier} <span class="note">(data credibility Sq = ${r.score.credibility} of 100)</span></dd>
+      <dt>Implied value</dt><dd><strong>${money(r.implied_value_usd)}</strong></dd>
     </dl>
+    <h3>Radar score — ${r.score.composite} of 100</h3>
+    <div class="bars">
+      ${bar('Size', r.score.size)}
+      ${bar('Growth quality', r.score.growth)}
+      ${bar('Maturity', r.score.maturity)}
+      ${bar('Breadth', r.score.breadth)}
+      ${bar('Credibility', r.score.credibility)}
+    </div>
+    <p class="note">Weights: size 30 · growth 30 · maturity 15 · breadth 10 · credibility 15. The board ranks by implied value; the score is the reader’s diagnostic, and a dimension the snapshot describes thinly is shrunk toward neutral 50, never scored zero.</p>
     <h3>Farm plan</h3>
-    <ol>${farmPlan(r).map((s) => `<li>${s}</li>`).join('')}</ol>`;
+    <p class="note">Plan cost: about $${r.farm_cost.capital_usd} of capital (${r.farm_cost.band} band) · complexity ${r.farm_cost.complexity} · gas and time are stated inside each step. No step names a URL: open the app from the protocol’s own official site, never from a link in a message.</p>
+    <ol>${r.farm_steps.map((s) => `<li>${s}</li>`).join('')}</ol>`;
 }
 
-function render() {
+function currentRows() {
   const q = $('q').value.trim().toLowerCase();
   const cat = $('cat').value;
+  const risk = $('risk').value;
+  const tag = $('tag').value;
   const watchOnly = $('watch-only').checked;
   const rows = R.rows.filter((r) =>
     (!watchOnly || watch.has(r.slug)) &&
     (cat === '' || r.category === cat) &&
+    (risk === '' || r.risk_level === risk) &&
+    (tag === '' || r.tags.includes(tag)) &&
     (q === '' || r.name.toLowerCase().includes(q) || r.slug.includes(q) || r.chains.some((c) => c.toLowerCase().includes(q))));
+  return rows.sort(SORTERS[$('sort').value] || SORTERS.value);
+}
+
+function render(keepSlug) {
+  const rows = currentRows();
   $('count').textContent = `${rows.length} of ${R.board_size} protocols`;
   document.querySelector('#board tbody').innerHTML = rows.map((r) => `
     <tr data-slug="${r.slug}">
       <td>${r.rank}</td>
-      <td>${r.name}${watch.has(r.slug) ? '<span class="badge">watchlist</span>' : ''}</td>
+      <td>${r.name}${watch.has(r.slug) ? '<span class="badge">watchlist</span>' : ''}<div class="rowtags">${chips(r.tags.slice(0, 3))}</div></td>
       <td>${r.category || '—'}</td>
-      <td>${r.chains.slice(0, 3).join(', ')}</td>
+      <td><span class="risk risk-${r.risk_level}">${r.risk_level}</span></td>
+      <td>${r.chains.length ? r.chains[0] + (r.chains.length > 1 ? ` +${r.chains.length - 1}` : '') : '—'}</td>
       <td class="num">${money(r.tvl_usd)}</td>
       <td class="num">${pct(r.change_7d)}</td>
       <td class="num"><strong>${money(r.implied_value_usd)}</strong></td>
@@ -93,18 +126,104 @@ function render() {
   document.querySelectorAll('tbody tr').forEach((tr) => {
     tr.addEventListener('click', () => showDetail(R.rows.find((r) => r.slug === tr.dataset.slug)));
   });
+  const keep = rows.find((r) => r.slug === keepSlug) || rows[0];
+  if (keep) showDetail(keep);
+}
+
+function hashState() {
+  const out = {};
+  for (const part of location.hash.replace(/^#/, '').split('&')) {
+    const at = part.indexOf('=');
+    if (at > 0) out[part.slice(0, at)] = decodeURIComponent(part.slice(at + 1));
+  }
+  return out;
+}
+
+function download(name, type, text) {
+  const url = URL.createObjectURL(new Blob([text], { type }));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function exportCSV() {
+  const rows = currentRows();
+  const cell = (v) => {
+    const s = v === null || v === undefined ? '' : String(v);
+    return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  };
+  const header = ['rank', 'slug', 'name', 'category', 'risk', 'token_evidence', 'tvl_usd', 'change_7d', 'implied_value_usd', 'radar_score', 'credibility', 'tags'];
+  const lines = rows.map((r) =>
+    [r.rank, r.slug, r.name, r.category || '', r.risk_level, r.token_evidence, r.tvl_usd, r.change_7d ?? '', r.implied_value_usd, r.score.composite, r.score.credibility, r.tags.join(' ')].map(cell).join(','),
+  );
+  download('token-radar-view.csv', 'text/csv', [header.join(','), ...lines].join('\n'));
+}
+
+function exportJSON() {
+  download('token-radar-view.json', 'application/json', JSON.stringify(currentRows(), null, 2));
+}
+
+function renderMatrix() {
+  const W = 880;
+  const H = 252;
+  const L = 48;
+  const B = 28;
+  const T = 12;
+  const Rt = 12;
+  const tvls = R.rows.map((r) => Math.log10(r.tvl_usd));
+  const lo = Math.min(...tvls);
+  const hi = Math.max(...tvls);
+  const maxV = Math.max(...R.rows.map((r) => r.implied_value_usd));
+  const x = (r) => L + ((Math.log10(r.tvl_usd) - lo) / (hi - lo)) * (W - L - Rt);
+  const y = (r) => T + (1 - r.score.growth / 100) * (H - T - B);
+  const rad = (r) => 2.5 + 6.5 * Math.sqrt(r.implied_value_usd / maxV);
+  const dots = R.rows.map(
+    (r) => `<circle class="dot dot-${r.risk_level}" cx="${x(r).toFixed(1)}" cy="${y(r).toFixed(1)}" r="${rad(r).toFixed(1)}" data-slug="${r.slug}"><title>${r.name} — TVL ${money(r.tvl_usd)}, growth quality ${r.score.growth}, implied ${money(r.implied_value_usd)}</title></circle>`,
+  ).join('');
+  $('matrix').innerHTML =
+    `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Opportunity matrix">` +
+    `<line x1="${L}" y1="${T}" x2="${L}" y2="${H - B}" class="axis" /><line x1="${L}" y1="${H - B}" x2="${W - Rt}" y2="${H - B}" class="axis" />` +
+    `<text transform="translate(14 ${(H - B) / 2}) rotate(-90)" text-anchor="middle" class="axis-label">growth quality ↑</text>` +
+    `<text x="${W - Rt - 4}" y="${H - 8}" text-anchor="end" class="axis-label">TVL (log scale) →</text>` +
+    dots +
+    `</svg>`;
+  $('matrix').addEventListener('click', (e) => {
+    const slug = e.target?.dataset?.slug;
+    if (!slug) return;
+    const row = R.rows.find((r) => r.slug === slug);
+    if (row) {
+      showDetail(row);
+      $('detail').scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  });
 }
 
 function init() {
+  renderMatrix();
+  const cal = R.calibration;
   $('meta-line').textContent =
     `${R.board_size} pre-token protocols ranked (${R.watchlist_size} on the house watchlist, ${R.early_size} early finds below its floor) · data as of ${R.as_of} · ${R.source} · model ${R.model_version}`;
+  $('cal-line').textContent =
+    `Multiples are measured, not chosen: ${cal.sample_size} protocols in this snapshot already trade with a recorded market cap, and their median market cap is ${cal.global_multiple}× TVL across ${cal.categories_measured} categories. Each category's multiple is its own median, shrunk toward that global figure when its sample is thin.`;
   const cats = [...new Set(R.rows.map((r) => r.category).filter(Boolean))].sort();
   $('cat').innerHTML = '<option value="">All categories</option>' + cats.map((c) => `<option>${c}</option>`).join('');
+  const tags = [...new Set(R.rows.flatMap((r) => r.tags))].sort();
+  $('tag').innerHTML = '<option value="">All signals</option>' + tags.map((t) => `<option>${t}</option>`).join('');
   $('live').innerHTML = R.live.map((p) => `<span>${p.name} · ${money(p.mcap_usd)}</span>`).join('');
   $('foot-line').textContent =
     'Implied values are this entry’s own model output, stated so a reader can disagree with them. A protocol records no token in the snapshot’s data; that is DefiLlama’s record, not proof none exists.';
-  ['q', 'cat', 'watch-only'].forEach((id) => $(id).addEventListener('input', render));
-  render();
-  if (R.rows.length) showDetail(R.rows[0]);
+  const h = hashState();
+  if (h.q) $('q').value = h.q;
+  if (h.cat && cats.includes(h.cat)) $('cat').value = h.cat;
+  if (h.risk && ['high', 'medium', 'low'].includes(h.risk)) $('risk').value = h.risk;
+  if (h.tag && tags.includes(h.tag)) $('tag').value = h.tag;
+  if (h.sort && SORTERS[h.sort]) $('sort').value = h.sort;
+  if (h.watch === '1') $('watch-only').checked = true;
+  ['q', 'cat', 'risk', 'tag', 'sort', 'watch-only'].forEach((id) => $(id).addEventListener('input', () => render()));
+  $('export-csv').addEventListener('click', exportCSV);
+  $('export-json').addEventListener('click', exportJSON);
+  render(h.slug);
 }
 init();

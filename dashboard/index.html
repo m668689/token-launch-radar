@@ -12,23 +12,45 @@
   <p class="sub" id="meta-line">Loading the board…</p>
   <p class="model-note">
     Every protocol below records no token yet. The board ranks each by an <strong>implied value</strong>:
-    what its token would be worth if it issued one at the multiple its category usually carries,
-    adjusted for its 7-day TVL growth, the length of its record and how many chains it runs on.
-    implied = TVL × category multiple × growth × maturity × breadth — the model is stated in full
-    on every row's detail view, and it is this entry's own claim, not a prediction that a token will come.
+    what its token would be worth if it issued one at the multiple its category actually carries.
+    implied = TVL × category multiple × growth × maturity × breadth × standing × credibility — the multiple is
+    <strong>measured</strong> from this snapshot's own trading protocols, growth is a clipped log return so one
+    wild week cannot dominate, maturity is a segmented utility with a discount for records that have
+    gone quiet for years, and standing is the protocol's TVL percentile blended between its category and the field.
+    Every row carries its signal tags, its risk level, a five-dimension radar score and the model's full working in its detail view.
+    <strong>Estimated implied value — a heuristic, not a market valuation</strong>, and not a prediction that a token will come.
   </p>
+  <p class="sub" id="cal-line"></p>
   <div class="controls">
     <input id="q" type="search" placeholder="Filter by name, slug or chain…" aria-label="Filter protocols">
     <select id="cat" aria-label="Filter by category"><option value="">All categories</option></select>
+    <select id="risk" aria-label="Filter by risk level">
+      <option value="">All risk levels</option><option value="high">High risk</option>
+      <option value="medium">Medium risk</option><option value="low">Low risk</option>
+    </select>
+    <select id="tag" aria-label="Filter by signal tag"><option value="">All signals</option></select>
+    <select id="sort" aria-label="Sort the board">
+      <option value="value">Sort: implied value</option><option value="score">Sort: radar score</option>
+      <option value="credibility">Sort: data credibility</option><option value="tvl">Sort: TVL</option>
+      <option value="growth">Sort: 7-day change</option><option value="age">Sort: record length</option>
+      <option value="standing">Sort: category standing</option>
+    </select>
     <label class="chk"><input id="watch-only" type="checkbox"> Watchlist only</label>
+    <button id="export-csv" type="button">Export view CSV</button>
+    <button id="export-json" type="button">Export view JSON</button>
     <span id="count" class="count"></span>
   </div>
 </header>
+<section class="matrix-wrap">
+  <h2>Opportunity matrix</h2>
+  <p class="sub">Each bubble is one protocol: across is TVL (log scale), up is growth quality, size is implied value, colour is risk. Pick a bubble to open its detail.</p>
+  <div id="matrix"></div>
+</section>
 <main>
   <section class="board-wrap">
     <table id="board">
       <thead>
-        <tr><th>#</th><th>Protocol</th><th>Category</th><th>Chains</th><th class="num">TVL</th><th class="num">7d</th><th class="num">Implied value</th></tr>
+        <tr><th>#</th><th>Protocol</th><th>Category</th><th>Risk</th><th>Chains</th><th class="num">TVL</th><th class="num">7d</th><th class="num">Implied value</th></tr>
       </thead>
       <tbody></tbody>
     </table>

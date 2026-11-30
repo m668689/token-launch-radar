@@ -1,4 +1,4 @@
-// The radar's valuation model, version 2: one sealed snapshot in, one ranked board out.
+// The radar's valuation model, version 3: one sealed snapshot in, one ranked board out.
 //
 // Every figure on the board is derived from the snapshot's own fields and nothing else:
 // no clock, no randomness, no network, so two runs over the same snapshot are byte-identical.
@@ -6,20 +6,35 @@
 //   implied = tvl_usd x category_multiple x growth_multiplier x maturity_multiplier
 //             x breadth_multiplier x standing_multiplier x credibility_multiplier
 //
-//   category_multiple   MEASURED from this snapshot, not chosen: the median market-cap/TVL
-//                       ratio of the protocols in the same category whose token already
-//                       trades with a recorded market cap, shrunk toward the global median
-//                       by sample size (k = 6) and clamped to [0.02, 1.5]. A category with
-//                       no trading sample uses the global median. In this snapshot 128
-//                       trading protocols carry a positive market cap; the global median
-//                       of their ratios is ~0.21. Multiples are rounded to 4 decimals at
+//   category_multiple   the observed mcap/TVL proxy, MEASURED from this snapshot, not
+//                       chosen: the median market-cap/TVL ratio of the protocols in the
+//                       same category whose token already trades with a recorded market
+//                       cap, shrunk toward the global median by sample size (k = 6) and
+//                       clamped to [0.02, 1.5]. A category with no trading sample uses
+//                       the global median. In this snapshot 128 trading protocols carry
+//                       a positive market cap; the global median of their ratios is
+//                       ~0.21. It is an observed relationship among protocols that
+//                       already issued, not a prediction of what an unissued protocol's
+//                       market cap will be. Multiples are rounded to 4 decimals at
 //                       measurement, so the printed multiple reproduces the printed base.
 //   growth_multiplier   a log-return on the 7-day TVL change, clipped to the ratio band
 //                       [0.5, 2], so one wild week cannot dominate: 1 + 0.45 x ln(ratio) /
-//                       ln(2). The snapshot carries this one change and no daily series,
-//                       so the model clips extremes; it does not claim to detect one-day
-//                       pulses, and says so wherever the figure is shown. An unreported
-//                       change scores a neutral 1 and is flagged, not faked.
+//                       ln(2) — taken not on the raw clipped return but on the return
+//                       after TVL-adjusted growth shrinkage: the clipped return is
+//                       pulled toward its category's (shrunk) median by a factor alpha
+//                       between 0.5 and 1, where alpha grows with the protocol's TVL
+//                       against its category's 75th-percentile TVL, so a huge week on
+//                       a tiny TVL — a few thousand dollars in or out — counts for
+//                       less than the same week at category scale, and every protocol
+//                       keeps at least half of its own signal. The snapshot carries
+//                       this one change and no daily series, so the model clips and
+//                       shrinks extremes; it does not claim to detect one-day pulses,
+//                       and says so wherever the figure is shown. An unreported change
+//                       scores a neutral 1 and is flagged, not faked. The same shrunk
+//                       category statistics give each row a robust z-score, and the
+//                       spike tags below are read off it: a move is a category spike
+//                       only when it is extreme against its own category, not merely
+//                       large in absolute terms.
 //   maturity_multiplier a segmented utility on the record's length: a cold start is worth
 //                       less, the golden window (one to four years) full weight, and a very
 //                       long silence decays again — the zombie discount. Unknown age: 0.80.
@@ -31,6 +46,14 @@
 //                       chains but carries no per-chain TVL, so breadth is a count, and
 //                       this model does not pretend to a concentration index (HHI, an
 //                       effective chain count) it cannot compute from the fields given.
+//                       Chain names are normalised (trimmed, de-duplicated ignoring
+//                       case, sorted) before anything counts them. Beside the score,
+//                       each row also carries a chain footprint — a display-only
+//                       percentile of the summed weights of its eight heaviest chains,
+//                       a chain's weight being 0.5 + 0.5 x the share of the snapshot's
+//                       protocols that name it. It is a weighted footprint from
+//                       chain-name coverage only, not a TVL concentration measure,
+//                       and it never enters the score.
 //   standing_multiplier 0.94 + 0.12 x the protocol's blended TVL percentile: its rank
 //                       inside its own category mixed with its rank across the whole
 //                       pre-token field by lambda = min(1, category size / 20), so a
@@ -43,7 +66,7 @@
 //
 // Beside the dollar figure, every row carries a five-dimension radar score (0-100 each,
 // weights in SCORE_WEIGHTS): size (the blended percentile itself), growth quality (the
-// field percentile of the clipped log-return), maturity (the segmented utility x 100),
+// blended category/field percentile of the shrunk log-return), maturity (the segmented utility x 100),
 // breadth (capped extra chains x 10) and credibility Sq = 100 x (0.35 completeness +
 // 0.25 time consistency + 0.25 anomaly plausibility + 0.15 verification). A dimension
 // whose input is missing is shrunk toward neutral 50 by its data quality q — missing
@@ -54,7 +77,12 @@
 // watchlist's own rule and all three token fields agree the snapshot records no token;
 // 'likely' a long, categorised record with no token recorded; 'unverified' a thin or
 // young record. None of them is proof a token does not exist — DefiLlama's record is
-// the only witness here. The implied value is a heuristic, not a market valuation.
+// the only witness here. Each row also carries the evidence as an explicit score,
+// token_evidence_score = 0.6 x (a positive market cap is recorded) + 0.3 x (a Gecko
+// id is recorded) + 0.1 x (a symbol is recorded): the strength of the evidence that a
+// token EXISTS, so a pre-token row reads 0 — no token evidence recorded — and the
+// number can never be mistaken for a launch probability. The implied value is a
+// heuristic, not a market valuation.
 //
 // Each row also carries signal tags and a risk level read off the same fields, and its
 // farm plan is sized and worded from those tags. No protocol is ever named or
@@ -99,6 +127,16 @@ export const MODEL = {
   standing_blend_full_size: 20,
   credibility_floor: 0.95,
   credibility_range: 0.05,
+  growth_stats_shrink_k: 6,
+  growth_stats_min_samples: 5,
+  growth_p75_min_samples: 10,
+  growth_shrink_alpha_floor: 0.5,
+  mad_scale_floor: 0.139762,
+  spike_z: 3.5,
+  outperformer_z: 2.5,
+  crash_z: 3.5,
+  footprint_top_k: 8,
+  growth_outperformer_gap: 0.3,
 } as const;
 
 /** The five-dimension radar score's weights: configurable, published, and summing to 1. */
@@ -111,7 +149,7 @@ export const SCORE_WEIGHTS = {
 } as const;
 
 /** This entry's model label, printed on the dashboard. */
-export const MODEL_VERSION = 'radar-xc-2';
+export const MODEL_VERSION = 'radar-xc-3';
 
 /** How many pre-token protocols below the watchlist floor join the board, largest TVL first. */
 export const EARLY_ROWS = 160;
@@ -119,7 +157,7 @@ export const EARLY_ROWS = 160;
 /** How many already-trading protocols the dashboard's live strip carries. */
 export const LIVE_ROWS = 24;
 
-/** One measured category multiple: the value used, and the sample it was measured from. */
+/** One measured observed mcap/TVL proxy: the value used, and the sample it was measured from. */
 export interface CategoryMultiple {
   multiple: number;
   samples: number;
@@ -144,11 +182,66 @@ function median(sorted: number[]): number {
   return sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
 }
 
+/** The type-7 quantile of a sorted list: linear interpolation between the closest ranks. */
+function quantile(sorted: number[], q: number): number {
+  if (sorted.length === 0) return 0;
+  const pos = (sorted.length - 1) * q;
+  const base = Math.floor(pos);
+  const rest = pos - base;
+  const next = sorted[base + 1];
+  return next === undefined ? sorted[base]! : sorted[base]! + rest * (next - sorted[base]!);
+}
+
+/** The median absolute deviation from a list's median: the robust spread the z-scores use. */
+function madOf(values: number[]): { med: number; mad: number } {
+  const sorted = [...values].sort((a, b) => a - b);
+  const med = median(sorted);
+  const devs = values.map((v) => Math.abs(v - med)).sort((a, b) => a - b);
+  return { med, mad: median(devs) };
+}
+
+/** A category statistic pulled toward the global one by sample size, the multiples' own k. */
+function shrunkStat(categoryValue: number, globalValue: number, n: number): number {
+  return (n * categoryValue + MODEL.growth_stats_shrink_k * globalValue) / (n + MODEL.growth_stats_shrink_k);
+}
+
 /**
- * Measure what one dollar of TVL is worth, per category, from the protocols in this
+ * A protocol's chain names, normalised before anything counts or displays them:
+ * trimmed, de-duplicated ignoring case (the first spelling seen is the one kept),
+ * and sorted, so two spellings of one chain can never count as two chains.
+ */
+export function normalizeChains(chains: string[]): string[] {
+  const seen = new Map<string, string>();
+  for (const raw of chains) {
+    const name = raw.trim();
+    if (name === '') continue;
+    const key = name.toLowerCase();
+    if (!seen.has(key)) seen.set(key, name);
+  }
+  return [...seen.values()].sort((a, b) => {
+    const la = a.toLowerCase();
+    const lb = b.toLowerCase();
+    return la < lb ? -1 : la > lb ? 1 : a < b ? -1 : a > b ? 1 : 0;
+  });
+}
+
+/**
+ * The token-evidence score E (0-1): how strongly the snapshot's own fields say a token
+ * EXISTS — 0.6 for a recorded positive market cap, 0.3 for a recorded Gecko id, 0.1 for
+ * a recorded symbol. A pre-token row reads 0. It classifies evidence; it is not a
+ * launch probability, and it never enters the score.
+ */
+export function evidenceScore(p: SnapshotProtocol): number {
+  const has = (s: string | null) => s !== null && s.trim() !== '';
+  return Math.round((0.6 * (p.mcap_usd !== null && p.mcap_usd > 0 ? 1 : 0) + 0.3 * (has(p.gecko_id) ? 1 : 0) + 0.1 * (has(p.symbol) ? 1 : 0)) * 100) / 100;
+}
+
+/**
+ * Measure the observed mcap/TVL proxy, per category, from the protocols in this
  * snapshot whose token already trades: the median of market cap over TVL, shrunk
  * toward the global median by the sample's size so a category with one wild sample
- * (a 400x outlier sits in this snapshot) cannot set its own price.
+ * (a 400x outlier sits in this snapshot) cannot set its own price. It is an observed
+ * relationship among issued protocols, not a forecast of an unissued one's value.
  */
 export function measureMultiples(snapshot: Snapshot): MultipleTable {
   const ratiosByCategory = new Map<string, number[]>();
@@ -248,6 +341,178 @@ export function growthPercentiles(universe: SnapshotProtocol[]): Map<string, num
   return out;
 }
 
+/** One protocol's growth, worked over by the category's own statistics. */
+export interface GrowthInfo {
+  /** The v2 clipped log-return, unshrunk; null when the week was not reported. */
+  x: number | null;
+  /** The clipped log-return after TVL-adjusted growth shrinkage; null when x is. */
+  xStar: number | null;
+  /** The shrinkage factor alpha in [0.5, 1]: how much of its own deviation a row keeps. */
+  alpha: number;
+  /** The robust z of x against the shrunk category median and MAD; null when x is. */
+  z: number | null;
+  /** The blended category/field percentile of xStar; null when xStar is. */
+  growthPct: number | null;
+  /** Growth percentile inside the category minus TVL percentile inside it, at least the gap. */
+  outperformer: boolean;
+}
+
+/**
+ * Every universe protocol's growth context, in one pass. The category statistics —
+ * the median and MAD of the clipped log-return — are shrunk toward the global ones by
+ * the multiples' own shrinkage (k = 6), a category with fewer than five reporting
+ * members falls back to the global pair outright, and the MAD is floored at ln(1.15)
+ * so a category whose members all sat still cannot turn a ripple into a spike. The
+ * shrinkage anchor for TVL is the category's 75th-percentile TVL (the global one when
+ * the category holds fewer than ten members). A protocol with no reported change, or
+ * no positive TVL, keeps the floor alpha of 0.5 in its credibility story and is never
+ * scored as if it were the smallest thing on the board.
+ */
+export function growthContext(universe: SnapshotProtocol[]): Map<string, GrowthInfo> {
+  const xs = new Map<string, number>();
+  for (const p of universe) {
+    const x = clippedLogReturn(p.change_7d);
+    if (x !== null) xs.set(p.slug, x);
+  }
+  const globalStats = madOf([...xs.values()]);
+  const byCategory = new Map<string, SnapshotProtocol[]>();
+  for (const p of universe) {
+    if (p.category === null) continue;
+    const list = byCategory.get(p.category) ?? [];
+    list.push(p);
+    byCategory.set(p.category, list);
+  }
+  const resolveStats = (category: string | null): { m: number; d: number } => {
+    if (category !== null) {
+      const members = (byCategory.get(category) ?? []).filter((p) => xs.has(p.slug));
+      if (members.length >= MODEL.growth_stats_min_samples) {
+        const local = madOf(members.map((p) => xs.get(p.slug)!));
+        return {
+          m: shrunkStat(local.med, globalStats.med, members.length),
+          d: Math.max(shrunkStat(local.mad, globalStats.mad, members.length), MODEL.mad_scale_floor),
+        };
+      }
+    }
+    return { m: globalStats.med, d: Math.max(globalStats.mad, MODEL.mad_scale_floor) };
+  };
+  const globalTvls = universe.map((p) => p.tvl_usd).sort((a, b) => a - b);
+  const globalP75 = quantile(globalTvls, 0.75);
+  const p75For = (category: string | null): number => {
+    if (category === null) return globalP75;
+    const members = byCategory.get(category) ?? [];
+    if (members.length < MODEL.growth_p75_min_samples) return globalP75;
+    return quantile(members.map((p) => p.tvl_usd).sort((a, b) => a - b), 0.75);
+  };
+  // Ranks of a key inside the category and across the field, for the blended percentile.
+  const rankAmong = (list: SnapshotProtocol[], key: (p: SnapshotProtocol) => number | null) => {
+    const withKey = list.filter((p) => key(p) !== null).sort((a, b) => key(a)! - key(b)! || (a.slug < b.slug ? -1 : 1));
+    const out = new Map<string, number>();
+    withKey.forEach((p, i) => out.set(p.slug, withKey.length <= 1 ? 0.5 : i / (withKey.length - 1)));
+    return out;
+  };
+  const xStarOf = new Map<string, number>();
+  const alphaOf = new Map<string, number>();
+  const zOf = new Map<string, number>();
+  for (const p of universe) {
+    const x = xs.get(p.slug);
+    if (x === undefined) continue;
+    const { m, d } = resolveStats(p.category);
+    const p75 = p75For(p.category);
+    const q = p.tvl_usd > 0 && p75 > 0 ? Math.min(1, Math.max(0, Math.log(1 + p.tvl_usd) / Math.log(1 + p75))) : 0;
+    const alpha = MODEL.growth_shrink_alpha_floor + (1 - MODEL.growth_shrink_alpha_floor) * q;
+    alphaOf.set(p.slug, alpha);
+    xStarOf.set(p.slug, m + alpha * (x - m));
+    zOf.set(p.slug, (x - m) / (1.4826 * d + 1e-9));
+  }
+  const globalStarRanks = rankAmong(universe, (p) => xStarOf.get(p.slug) ?? null);
+  const globalTvlRanks = rankAmong(universe, (p) => p.tvl_usd);
+  const categoryStarRanks = new Map<string, Map<string, number>>();
+  const categoryTvlRanks = new Map<string, Map<string, number>>();
+  for (const [category, members] of byCategory) {
+    categoryStarRanks.set(category, rankAmong(members, (p) => xStarOf.get(p.slug) ?? null));
+    categoryTvlRanks.set(category, rankAmong(members, (p) => p.tvl_usd));
+  }
+  const out = new Map<string, GrowthInfo>();
+  for (const p of universe) {
+    const x = xs.get(p.slug) ?? null;
+    const xStar = xStarOf.get(p.slug) ?? null;
+    let growthPct: number | null = null;
+    let outperformer = false;
+    if (xStar !== null) {
+      const globalPct = globalStarRanks.get(p.slug)!;
+      const catRanks = p.category !== null ? categoryStarRanks.get(p.category) : undefined;
+      const catPct = catRanks?.get(p.slug);
+      if (catPct !== undefined && p.category !== null) {
+        const groupSize = (byCategory.get(p.category) ?? []).filter((q) => xStarOf.has(q.slug)).length;
+        const lambda = Math.min(1, groupSize / MODEL.standing_blend_full_size);
+        growthPct = lambda * catPct + (1 - lambda) * globalPct;
+        const tvlCatPct = categoryTvlRanks.get(p.category)?.get(p.slug);
+        if (tvlCatPct !== undefined && catPct - tvlCatPct >= MODEL.growth_outperformer_gap) outperformer = true;
+      } else {
+        growthPct = globalPct;
+      }
+    }
+    out.set(p.slug, {
+      x,
+      xStar,
+      alpha: alphaOf.get(p.slug) ?? MODEL.growth_shrink_alpha_floor,
+      z: zOf.get(p.slug) ?? null,
+      growthPct,
+      outperformer,
+    });
+  }
+  return out;
+}
+
+/** One protocol's chain footprint: a display percentile and the robust z of its chain count. */
+export interface ChainInfo {
+  /** Percentile (0-100) of the summed weights of the protocol's heaviest chains. */
+  footprint: number;
+  /** The robust z of ln(1 + chain count) across the whole snapshot. */
+  countZ: number;
+}
+
+/**
+ * Every snapshot protocol's chain footprint, display only. A chain's weight is
+ * 0.5 + 0.5 x the share of the snapshot's protocols that name it, so a chain almost
+ * nobody lists still counts for something and a ubiquitous one for at most 1; a
+ * protocol's raw footprint is the sum over its eight heaviest chains, so a protocol
+ * that lists 176 chains cannot win on stamina alone. The count z falls back to the
+ * interquartile scale when the MAD collapses — over half of this snapshot lists a
+ * single chain, so the MAD of ln(1 + count) is 0 and would call every second chain
+ * an anomaly. None of this enters any score: with no per-chain TVL in the snapshot,
+ * a footprint is coverage, not concentration.
+ */
+export function chainContext(snapshot: Snapshot): Map<string, ChainInfo> {
+  const n = snapshot.protocols.length;
+  const df = new Map<string, number>();
+  for (const p of snapshot.protocols) {
+    for (const chain of p.chains) {
+      const key = chain.toLowerCase();
+      df.set(key, (df.get(key) ?? 0) + 1);
+    }
+  }
+  const weight = (chain: string) => 0.5 + 0.5 * ((df.get(chain.toLowerCase()) ?? 0) / Math.max(1, n));
+  const raw = new Map<string, number>();
+  for (const p of snapshot.protocols) {
+    const weights = p.chains.map(weight).sort((a, b) => b - a);
+    raw.set(p.slug, weights.slice(0, MODEL.footprint_top_k).reduce((sum, w) => sum + w, 0));
+  }
+  const byRaw = [...snapshot.protocols].sort((a, b) => raw.get(a.slug)! - raw.get(b.slug)! || (a.slug < b.slug ? -1 : 1));
+  const pctOf = new Map<string, number>();
+  byRaw.forEach((p, i) => pctOf.set(p.slug, byRaw.length <= 1 ? 50 : Math.round((1000 * i) / (byRaw.length - 1)) / 10));
+  const counts = snapshot.protocols.map((p) => Math.log(1 + p.chains.length));
+  const { med, mad } = madOf(counts);
+  const sortedCounts = [...counts].sort((a, b) => a - b);
+  const iqr = quantile(sortedCounts, 0.75) - quantile(sortedCounts, 0.25);
+  const scale = Math.max(1.4826 * mad, iqr / 1.349, 1e-9);
+  const out = new Map<string, ChainInfo>();
+  for (const p of snapshot.protocols) {
+    out.set(p.slug, { footprint: pctOf.get(p.slug) ?? 50, countZ: (Math.log(1 + p.chains.length) - med) / scale });
+  }
+  return out;
+}
+
 /**
  * The data-credibility score Sq (0-100): how well the snapshot describes this protocol.
  * Completeness counts the nullable fields present; time consistency checks the record's
@@ -297,6 +562,11 @@ export interface BoardRow {
   chains: string[];
   tvl_usd: number;
   change_7d: number | null;
+  change_7d_raw: number | null;
+  change_7d_adj: number | null;
+  growth_shrink_alpha: number;
+  token_evidence_score: number;
+  chain_footprint: number;
   mcap_usd: number | null;
   listed_at: string | null;
   gecko_id: string | null;
@@ -335,6 +605,10 @@ export interface RadarRow {
   chains: string[];
   tvl_usd: number;
   change_7d: number | null;
+  change_7d_adj: number | null;
+  growth_shrink_alpha: number;
+  token_evidence_score: number;
+  chain_footprint: number;
   mcap_usd: number | null;
   listed_at: string | null;
   age_days: number | null;
@@ -368,6 +642,20 @@ export interface LiveRow {
   change_7d: number | null;
 }
 
+/** One category's observed mcap/TVL proxy with the sample it was measured from, for the dashboard's calibration panel. */
+export interface CategoryProxy {
+  category: string;
+  multiple: number;
+  samples: number;
+}
+
+/** How close the board's edge is: its last row against the strongest early-pool protocol left off it. */
+export interface Cutoff {
+  board_last_usd: number;
+  best_excluded_usd: number | null;
+  gap_usd: number | null;
+}
+
 /** Everything the dashboard renders. */
 export interface RadarData {
   as_of: string;
@@ -375,6 +663,9 @@ export interface RadarData {
   floor_usd: number;
   model_version: string;
   calibration: Calibration;
+  multiples: CategoryProxy[];
+  universe_size: number;
+  cutoff: Cutoff;
   watchlist: string[];
   watchlist_size: number;
   board_size: number;
@@ -430,13 +721,39 @@ export function maturityFor(age: number | null): number {
   return 0.85;
 }
 
-/** The signal tags one protocol's record earns, in a fixed order so output is stable. */
-export function tagsFor(p: SnapshotProtocol, age: number | null, standing: { pct: number; scope: StandingScope }): string[] {
+/**
+ * The signal tags one protocol's record earns, in a fixed order so output is stable.
+ * The spike family is read off the robust z of the week's clipped log-return against
+ * the protocol's own category (the same shrunk median and floored MAD the growth
+ * shrinkage uses), with an absolute semantic floor so the words never lie: a move is
+ * a 'category-spike' only when it is both large (+50% or more) and extreme for its
+ * category (z at least 3.5); a large move its category shares is an 'absolute-surge';
+ * a category-relative outlier under +50% is a 'relative-outperformer', never a spike.
+ * The downside is symmetric: 'category-crash' needs both -30% or worse and z at most
+ * -3.5, else the plain 'sharp-drop' stands. The old one-size 'spike-up' tag is gone:
+ * the two surge tags replace it, and the dashboard's tag filter is built from the
+ * tags rows actually carry, so no stale option survives.
+ */
+export function tagsFor(
+  p: SnapshotProtocol,
+  age: number | null,
+  standing: { pct: number; scope: StandingScope },
+  growth: { z: number | null; outperformer: boolean },
+  chain: { countZ: number },
+): string[] {
   const tags: string[] = [];
   const change = p.change_7d;
-  if (change !== null && change >= 50) tags.push('spike-up');
-  if (change !== null && change <= -30) tags.push('sharp-drop');
+  const z = growth.z;
+  if (change !== null && change >= 50) {
+    tags.push(z !== null && z >= MODEL.spike_z ? 'category-spike' : 'absolute-surge');
+  } else if (change !== null && z !== null && z >= MODEL.outperformer_z) {
+    tags.push('relative-outperformer');
+  }
+  if (change !== null && change <= -30) {
+    tags.push(z !== null && z <= -MODEL.crash_z ? 'category-crash' : 'sharp-drop');
+  }
   if (change !== null && change >= 2 && change <= 25) tags.push('steady-growth');
+  if (growth.outperformer) tags.push('growth-outperformer');
   if (change === null) tags.push('no-momentum-data');
   if (age !== null && age < 180) tags.push('young');
   if (age !== null && age >= 365 && age <= 1460) tags.push('golden-window');
@@ -445,6 +762,8 @@ export function tagsFor(p: SnapshotProtocol, age: number | null, standing: { pct
   if (age === null) tags.push('age-unknown');
   if (p.chains.length === 1) tags.push('single-chain');
   if (p.chains.length >= 5) tags.push('multi-chain');
+  if (p.chains.length > 20) tags.push('broad-chain-coverage');
+  if (chain.countZ >= MODEL.spike_z) tags.push('extreme-chain-footprint');
   if (standing.scope !== 'global' && standing.pct >= 0.9) tags.push('category-leader');
   if (p.category === null) tags.push('uncategorised');
   return tags;
@@ -452,7 +771,14 @@ export function tagsFor(p: SnapshotProtocol, age: number | null, standing: { pct
 
 /** The risk level the tags add up to: any hot flag makes the row high, a calm golden record low. */
 export function riskFor(tags: string[]): 'high' | 'medium' | 'low' {
-  if (tags.includes('spike-up') || tags.includes('sharp-drop') || tags.includes('young')) return 'high';
+  if (
+    tags.includes('category-spike') ||
+    tags.includes('absolute-surge') ||
+    tags.includes('category-crash') ||
+    tags.includes('sharp-drop') ||
+    tags.includes('young')
+  )
+    return 'high';
   if (tags.includes('golden-window') && (tags.includes('steady-growth') || tags.includes('category-leader'))) return 'low';
   return 'medium';
 }
@@ -462,6 +788,10 @@ export interface ScoreContext {
   standing: { pct: number; scope: StandingScope };
   growthPct: number | null;
   onWatchlist: boolean;
+  /** The growth week's worked form: the shrunk return the multiplier is taken on, its robust z, its flags. */
+  growth: GrowthInfo;
+  /** The chain footprint context: the robust z of the row's chain count. */
+  chain: ChainInfo;
 }
 
 /** The full scoring of one protocol: every multiplier, the five dimensions, the tags, the risk. */
@@ -487,8 +817,7 @@ export function scoreProtocol(
 } {
   const multiple = multipleFor(p, table);
   const baseValue = p.tvl_usd * multiple.multiple;
-  const t = clippedLogReturn(p.change_7d);
-  const growthMult = 1 + MODEL.growth_weight * (t ?? 0);
+  const growthMult = 1 + MODEL.growth_weight * (ctx.growth.xStar ?? 0);
   const age = ageDays(asOf, p.listed_at);
   const maturityMult = maturityFor(age);
   const extraChains = Math.min(Math.max(p.chains.length - 1, 0), MODEL.breadth_max_extra_chains);
@@ -496,7 +825,7 @@ export function scoreProtocol(
   const standingMult = MODEL.standing_base + MODEL.standing_range * ctx.standing.pct;
   const sq = credibilityFor(p, asOf, age, ctx.onWatchlist);
   const credibilityMult = MODEL.credibility_floor + (MODEL.credibility_range * sq) / 100;
-  const tags = tagsFor(p, age, ctx.standing);
+  const tags = tagsFor(p, age, ctx.standing, ctx.growth, ctx.chain);
   // The five dimensions: a missing input shrinks its dimension toward neutral 50 by q.
   const size = Math.round(100 * ctx.standing.pct);
   const growth = ctx.growthPct === null ? 50 : Math.round(100 * ctx.growthPct);
@@ -579,13 +908,17 @@ function actionFor(p: SnapshotProtocol, capital: number, chain: string): string 
 /** What the row's risk level tells the farmer to do about it, in one sentence. */
 function riskSentence(risk: 'high' | 'medium' | 'low', tags: string[]): string {
   const named = tags.length > 0 ? tags.join(', ') : 'none';
+  const volatile =
+    tags.includes('category-spike') || tags.includes('category-crash')
+      ? ' Its week was extreme even for its own category — expect sharp volatility and do not size up on the strength of one week.'
+      : '';
   if (risk === 'high') {
-    return `This row carries the flags ${named}: treat it as a speculative ticket — test size only, and re-check the position every week.`;
+    return `This row carries the flags ${named}: treat it as a speculative ticket — test size only, and re-check the position every week.${volatile}`;
   }
   if (risk === 'low') {
     return `This row carries the flags ${named}: the steadier end of this board, but re-check the position weekly all the same.`;
   }
-  return `This row carries the flags ${named}: keep the position modest and re-check it every week.`;
+  return `This row carries the flags ${named}: keep the position modest and re-check it every week.${volatile}`;
 }
 
 /** What a row's farm plan costs: the capital after the risk sizing, its band, its complexity. */
@@ -624,11 +957,12 @@ export function farmSteps(p: SnapshotProtocol, scored: { age: number | null; tag
 }
 
 /** The ranked board and the multiple table it was scored with, in one pass. */
-function buildBoardScored(snapshot: Snapshot): { board: BoardRow[]; table: MultipleTable } {
+function buildBoardScored(snapshot: Snapshot): { board: BoardRow[]; table: MultipleTable; cutoff: Cutoff } {
   const table = measureMultiples(snapshot);
   const universe = snapshot.protocols.filter(isRankable);
   const standings = categoryPercentiles(universe);
-  const growthPcts = growthPercentiles(universe);
+  const growthCtx = growthContext(universe);
+  const chainCtx = chainContext(snapshot);
   const watchSet = new Set(snapshot.watchlist);
   const bySlug = new Map(snapshot.protocols.map((p) => [p.slug, p]));
   const chosen = new Map<string, SnapshotProtocol>();
@@ -642,16 +976,28 @@ function buildBoardScored(snapshot: Snapshot): { board: BoardRow[]; table: Multi
     .slice(0, EARLY_ROWS);
   for (const p of early) chosen.set(p.slug, p);
 
-  const scored = [...chosen.values()].map((p) => {
+  const ctxFor = (p: SnapshotProtocol): ScoreContext => {
     const standing = standings.get(p.slug) ?? { pct: 0.5, scope: 'global' as const };
-    const ctx: ScoreContext = {
-      standing,
-      growthPct: growthPcts.get(p.slug) ?? null,
-      onWatchlist: watchSet.has(p.slug),
+    const raw = clippedLogReturn(p.change_7d);
+    const growth: GrowthInfo = growthCtx.get(p.slug) ?? {
+      x: raw,
+      xStar: raw,
+      alpha: MODEL.growth_shrink_alpha_floor,
+      z: null,
+      growthPct: null,
+      outperformer: false,
     };
-    return { p, standing, v: scoreProtocol(p, snapshot.as_of, table, ctx) };
+    const chain: ChainInfo = chainCtx.get(p.slug) ?? { footprint: 50, countZ: 0 };
+    return { standing, growthPct: growth.growthPct, onWatchlist: watchSet.has(p.slug), growth, chain };
+  };
+
+  const scored = [...chosen.values()].map((p) => {
+    const ctx = ctxFor(p);
+    return { p, standing: ctx.standing, growth: ctx.growth, chain: ctx.chain, v: scoreProtocol(p, snapshot.as_of, table, ctx) };
   });
   scored.sort((a, b) => b.v.implied - a.v.implied || (a.p.slug < b.p.slug ? -1 : 1));
+  const adjPct = (xStar: number | null): number | null =>
+    xStar === null ? null : Math.round((Math.pow(2, xStar) - 1) * 10000) / 100;
   const board = scored.map((s, i) => ({
     rank: i + 1,
     slug: s.p.slug,
@@ -660,6 +1006,11 @@ function buildBoardScored(snapshot: Snapshot): { board: BoardRow[]; table: Multi
     chains: s.p.chains,
     tvl_usd: s.p.tvl_usd,
     change_7d: s.p.change_7d,
+    change_7d_raw: s.p.change_7d,
+    change_7d_adj: adjPct(s.growth.xStar),
+    growth_shrink_alpha: round4(s.growth.alpha),
+    token_evidence_score: evidenceScore(s.p),
+    chain_footprint: s.chain.footprint,
     mcap_usd: s.p.mcap_usd,
     listed_at: s.p.listed_at,
     gecko_id: s.p.gecko_id,
@@ -688,7 +1039,24 @@ function buildBoardScored(snapshot: Snapshot): { board: BoardRow[]; table: Multi
     },
     farm_steps: farmSteps(s.p, s.v),
   }));
-  return { board, table };
+  // The board's edge, stated honestly: its last row against the strongest protocol
+  // that competed for the same seats and missed — the early pool below the floor.
+  // (Rankable protocols above the floor that are not on the watchlist are outside
+  // this board's stated scope — watchlist plus early finds — so they are not the
+  // board's rank 201 and are never compared here.)
+  let bestExcluded: number | null = null;
+  for (const p of universe) {
+    if (chosen.has(p.slug) || p.tvl_usd >= snapshot.floor_usd) continue;
+    const v = scoreProtocol(p, snapshot.as_of, table, ctxFor(p));
+    if (bestExcluded === null || v.implied > bestExcluded) bestExcluded = v.implied;
+  }
+  const last = board.length > 0 ? board[board.length - 1]!.implied_value_usd : 0;
+  const cutoff: Cutoff = {
+    board_last_usd: last,
+    best_excluded_usd: bestExcluded,
+    gap_usd: bestExcluded === null ? null : last - bestExcluded,
+  };
+  return { board, table, cutoff };
 }
 
 /** The ranked board: every watchlist protocol, then the early rows below the floor, best value first. */
@@ -715,7 +1083,7 @@ export function liveRows(snapshot: Snapshot): LiveRow[] {
 
 /** The board plus everything the dashboard renders, in one pass. */
 export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: RadarData } {
-  const { board, table } = buildBoardScored(snapshot);
+  const { board, table, cutoff } = buildBoardScored(snapshot);
   const watch = new Set(snapshot.watchlist);
   const radar: RadarData = {
     as_of: snapshot.as_of,
@@ -723,6 +1091,11 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     floor_usd: snapshot.floor_usd,
     model_version: MODEL_VERSION,
     calibration: table.calibration,
+    multiples: [...table.byCategory.entries()]
+      .map(([category, v]) => ({ category, multiple: round4(v.multiple), samples: v.samples }))
+      .sort((a, b) => (a.category < b.category ? -1 : 1)),
+    universe_size: snapshot.protocols.length,
+    cutoff,
     watchlist: [...snapshot.watchlist],
     watchlist_size: snapshot.watchlist.length,
     board_size: board.length,
@@ -736,6 +1109,10 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       chains: r.chains,
       tvl_usd: r.tvl_usd,
       change_7d: r.change_7d,
+      change_7d_adj: r.change_7d_adj,
+      growth_shrink_alpha: r.growth_shrink_alpha,
+      token_evidence_score: r.token_evidence_score,
+      chain_footprint: r.chain_footprint,
       mcap_usd: r.mcap_usd,
       listed_at: r.listed_at,
       age_days: r.age_days,
@@ -810,7 +1187,7 @@ export function parseSnapshot(text: string): Snapshot {
       slug: p.slug,
       name: p.name,
       category: typeof p.category === 'string' ? p.category : null,
-      chains: Array.isArray(p.chains) ? p.chains.filter((c): c is string => typeof c === 'string') : [],
+      chains: Array.isArray(p.chains) ? normalizeChains(p.chains.filter((c): c is string => typeof c === 'string')) : [],
       tvl_usd: p.tvl_usd,
       change_7d: typeof p.change_7d === 'number' && Number.isFinite(p.change_7d) ? p.change_7d : null,
       mcap_usd: typeof p.mcap_usd === 'number' && Number.isFinite(p.mcap_usd) ? p.mcap_usd : null,

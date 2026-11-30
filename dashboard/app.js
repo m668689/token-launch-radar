@@ -35,6 +35,7 @@ const SORTERS = {
   growth: (a, b) => (b.change_7d ?? -Infinity) - (a.change_7d ?? -Infinity) || a.rank - b.rank,
   age: (a, b) => (b.age_days ?? -1) - (a.age_days ?? -1) || a.rank - b.rank,
   standing: (a, b) => b.category_pct - a.category_pct || a.rank - b.rank,
+  footprint: (a, b) => b.chain_footprint - a.chain_footprint || a.rank - b.rank,
 };
 
 const EVIDENCE_NOTES = {
@@ -52,8 +53,8 @@ function showDetail(r) {
   const d = $('detail');
   const multipleNote =
     r.multiple_samples > 0
-      ? `measured: the median market cap ÷ TVL of ${r.multiple_samples} trading ${r.category || ''} protocol${r.multiple_samples === 1 ? '' : 's'} in this snapshot`
-      : `the global median of ${R.calibration.sample_size} trading protocols — no trading sample in this category`;
+      ? `measured: the observed median market cap ÷ TVL of ${r.multiple_samples} trading ${r.category || ''} protocol${r.multiple_samples === 1 ? '' : 's'} in this snapshot — an observed relationship, not a prediction`
+      : `the global observed median of ${R.calibration.sample_size} trading protocols — no trading sample in this category`;
   d.innerHTML = `
     <h2>${r.name}${watch.has(r.slug) ? '<span class="badge">watchlist</span>' : ''}</h2>
     <div class="sub">${r.slug} · records no token yet · risk <span class="risk risk-${r.risk_level}">${r.risk_level}</span></div>
@@ -64,14 +65,17 @@ function showDetail(r) {
       <dt>Chains</dt><dd>${r.chains.join(', ') || '—'}</dd>
       <dt>TVL</dt><dd>${money(r.tvl_usd)}</dd>
       <dt>7-day change</dt><dd>${r.change_7d === null ? 'not reported' : r.change_7d.toFixed(1) + '%'}</dd>
+      <dt>7-day change, as scored</dt><dd>${r.change_7d_adj === null ? 'not reported' : r.change_7d_adj.toFixed(1) + '%'} <span class="note">(the raw week after TVL-adjusted growth shrinkage toward the category median, α = ${r.growth_shrink_alpha})</span></dd>
       <dt>Record begins</dt><dd>${r.listed_at || '—'}${r.age_days === null ? '' : ` (${r.age_days} days)`}</dd>
       <dt>Token evidence</dt><dd><strong>${r.token_evidence}</strong> <span class="note">(${EVIDENCE_NOTES[r.token_evidence]})</span></dd>
+      <dt>Token evidence score</dt><dd>E = ${r.token_evidence_score.toFixed(1)} <span class="note">(the strength of the evidence a token exists in this record; 0 = no token evidence recorded — not a launch probability)</span></dd>
+      <dt>Chain footprint</dt><dd>${r.chain_footprint.toFixed(1)} of 100 <span class="note">(weighted footprint from chain-name coverage only — not a TVL concentration measure; never scored)</span></dd>
       <dt>Implied value</dt><dd><strong>${money(r.implied_value_usd)}</strong></dd>
     </dl>
     <h3>How the model got there</h3>
     <dl>
       <dt>TVL</dt><dd>${money(r.tvl_usd)}</dd>
-      <dt>Category multiple</dt><dd>× ${r.category_multiple} <span class="note">(${multipleNote})</span></dd>
+      <dt>Observed mcap/TVL proxy</dt><dd>× ${r.category_multiple} <span class="note">(${multipleNote})</span></dd>
       <dt>Base value</dt><dd>${money(r.base_value_usd)}</dd>
       <dt>Growth (log)</dt><dd>× ${r.growth_multiplier}</dd>
       <dt>Maturity</dt><dd>× ${r.maturity_multiplier}</dd>
@@ -119,6 +123,7 @@ function render(keepSlug) {
       <td>${r.category || '—'}</td>
       <td><span class="risk risk-${r.risk_level}">${r.risk_level}</span></td>
       <td>${r.chains.length ? r.chains[0] + (r.chains.length > 1 ? ` +${r.chains.length - 1}` : '') : '—'}</td>
+      <td class="num">${r.chain_footprint.toFixed(1)}</td>
       <td class="num">${money(r.tvl_usd)}</td>
       <td class="num">${pct(r.change_7d)}</td>
       <td class="num"><strong>${money(r.implied_value_usd)}</strong></td>
@@ -154,9 +159,9 @@ function exportCSV() {
     const s = v === null || v === undefined ? '' : String(v);
     return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
   };
-  const header = ['rank', 'slug', 'name', 'category', 'risk', 'token_evidence', 'tvl_usd', 'change_7d', 'implied_value_usd', 'radar_score', 'credibility', 'tags'];
+  const header = ['rank', 'slug', 'name', 'category', 'risk', 'token_evidence', 'token_evidence_score', 'chain_footprint', 'tvl_usd', 'change_7d', 'change_7d_adj', 'implied_value_usd', 'radar_score', 'credibility', 'tags'];
   const lines = rows.map((r) =>
-    [r.rank, r.slug, r.name, r.category || '', r.risk_level, r.token_evidence, r.tvl_usd, r.change_7d ?? '', r.implied_value_usd, r.score.composite, r.score.credibility, r.tags.join(' ')].map(cell).join(','),
+    [r.rank, r.slug, r.name, r.category || '', r.risk_level, r.token_evidence, r.token_evidence_score, r.chain_footprint, r.tvl_usd, r.change_7d ?? '', r.change_7d_adj ?? '', r.implied_value_usd, r.score.composite, r.score.credibility, r.tags.join(' ')].map(cell).join(','),
   );
   download('token-radar-view.csv', 'text/csv', [header.join(','), ...lines].join('\n'));
 }
@@ -180,7 +185,7 @@ function renderMatrix() {
   const y = (r) => T + (1 - r.score.growth / 100) * (H - T - B);
   const rad = (r) => 2.5 + 6.5 * Math.sqrt(r.implied_value_usd / maxV);
   const dots = R.rows.map(
-    (r) => `<circle class="dot dot-${r.risk_level}" cx="${x(r).toFixed(1)}" cy="${y(r).toFixed(1)}" r="${rad(r).toFixed(1)}" data-slug="${r.slug}"><title>${r.name} — TVL ${money(r.tvl_usd)}, growth quality ${r.score.growth}, implied ${money(r.implied_value_usd)}</title></circle>`,
+    (r) => `<circle class="dot dot-${r.risk_level}${r.tags.includes('growth-outperformer') ? ' dot-out' : ''}" cx="${x(r).toFixed(1)}" cy="${y(r).toFixed(1)}" r="${rad(r).toFixed(1)}" data-slug="${r.slug}"><title>${r.name} — TVL ${money(r.tvl_usd)}, growth quality ${r.score.growth}, implied ${money(r.implied_value_usd)}${r.tags.includes('growth-outperformer') ? ', growth outperformer in its category' : ''}</title></circle>`,
   ).join('');
   $('matrix').innerHTML =
     `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Opportunity matrix">` +
@@ -206,14 +211,22 @@ function init() {
   $('meta-line').textContent =
     `${R.board_size} pre-token protocols ranked (${R.watchlist_size} on the house watchlist, ${R.early_size} early finds below its floor) · data as of ${R.as_of} · ${R.source} · model ${R.model_version}`;
   $('cal-line').textContent =
-    `Multiples are measured, not chosen: ${cal.sample_size} protocols in this snapshot already trade with a recorded market cap, and their median market cap is ${cal.global_multiple}× TVL across ${cal.categories_measured} categories. Each category's multiple is its own median, shrunk toward that global figure when its sample is thin.`;
+    `The observed mcap/TVL proxy is measured, not chosen: ${cal.sample_size} protocols in this snapshot already trade with a recorded market cap, and their median market cap is ${cal.global_multiple}× TVL across ${cal.categories_measured} categories. Each category's proxy is its own median, shrunk toward that global figure when its sample is thin — an observed relationship among issued protocols, not a prediction of an unissued one's market cap.`;
+  $('cal-list').innerHTML = (R.multiples || [])
+    .map((m) => `<span>${m.category} ×${m.multiple} <em>(n=${m.samples})</em></span>`)
+    .join('');
   const cats = [...new Set(R.rows.map((r) => r.category).filter(Boolean))].sort();
   $('cat').innerHTML = '<option value="">All categories</option>' + cats.map((c) => `<option>${c}</option>`).join('');
   const tags = [...new Set(R.rows.flatMap((r) => r.tags))].sort();
   $('tag').innerHTML = '<option value="">All signals</option>' + tags.map((t) => `<option>${t}</option>`).join('');
   $('live').innerHTML = R.live.map((p) => `<span>${p.name} · ${money(p.mcap_usd)}</span>`).join('');
+  const cut = R.cutoff || {};
+  const cutNote =
+    cut.best_excluded_usd !== null && cut.best_excluded_usd !== undefined
+      ? ` The board seats the ${R.watchlist_size} watchlist protocols plus the largest early protocols below the watchlist floor: its last row implies ${money(cut.board_last_usd)}, and the strongest early protocol left off the board implies ${money(cut.best_excluded_usd)} — a cutoff gap of ${money(Math.abs(cut.gap_usd))}${cut.gap_usd < 0 ? ' the other way' : ''}, so the board's edge is a scope line, not a statistical cliff.`
+      : '';
   $('foot-line').textContent =
-    'Implied values are this entry’s own model output, stated so a reader can disagree with them. A protocol records no token in the snapshot’s data; that is DefiLlama’s record, not proof none exists.';
+    `Ranked Top ${R.board_size} — snapshot universe: ${R.universe_size} protocols.${cutNote} Implied values are this entry’s own model output, stated so a reader can disagree with them. A protocol records no token in the snapshot’s data; that is DefiLlama’s record, not proof none exists.`;
   const h = hashState();
   if (h.q) $('q').value = h.q;
   if (h.cat && cats.includes(h.cat)) $('cat').value = h.cat;

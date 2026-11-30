@@ -12,15 +12,23 @@
   <p class="sub" id="meta-line">Loading the board…</p>
   <p class="model-note">
     Every protocol below records no token yet. The board ranks each by an <strong>implied value</strong>:
-    what its token would be worth if it issued one at the multiple its category actually carries.
-    implied = TVL × category multiple × growth × maturity × breadth × standing × credibility — the multiple is
-    <strong>measured</strong> from this snapshot's own trading protocols, growth is a clipped log return so one
-    wild week cannot dominate, maturity is a segmented utility with a discount for records that have
-    gone quiet for years, and standing is the protocol's TVL percentile blended between its category and the field.
+    what its token would be worth if it issued one at the proxy its category actually carries.
+    implied = TVL × observed mcap/TVL proxy × growth × maturity × breadth × standing × credibility — the proxy is
+    <strong>measured</strong> from this snapshot's own trading protocols, and it is an observed relationship among
+    protocols that already issued, not a prediction of what an unissued protocol's market cap will be.
+    Growth is the week's clipped log return after TVL-adjusted growth shrinkage toward its category median,
+    so one wild week on a tiny TVL cannot dominate; maturity is a segmented utility with a discount for records
+    that have gone quiet for years, and standing is the protocol's TVL percentile blended between its category and the field.
+    The footprint column is a weighted footprint from chain-name coverage only — <strong>not a TVL concentration
+    measure</strong> — and it never enters the score.
     Every row carries its signal tags, its risk level, a five-dimension radar score and the model's full working in its detail view.
     <strong>Estimated implied value — a heuristic, not a market valuation</strong>, and not a prediction that a token will come.
   </p>
   <p class="sub" id="cal-line"></p>
+  <details class="cal-panel">
+    <summary>The observed mcap/TVL proxy by category — and the sample behind each one</summary>
+    <div id="cal-list" class="cal-list"></div>
+  </details>
   <div class="controls">
     <input id="q" type="search" placeholder="Filter by name, slug or chain…" aria-label="Filter protocols">
     <select id="cat" aria-label="Filter by category"><option value="">All categories</option></select>
@@ -33,7 +41,7 @@
       <option value="value">Sort: implied value</option><option value="score">Sort: radar score</option>
       <option value="credibility">Sort: data credibility</option><option value="tvl">Sort: TVL</option>
       <option value="growth">Sort: 7-day change</option><option value="age">Sort: record length</option>
-      <option value="standing">Sort: category standing</option>
+      <option value="standing">Sort: category standing</option><option value="footprint">Sort: chain footprint</option>
     </select>
     <label class="chk"><input id="watch-only" type="checkbox"> Watchlist only</label>
     <button id="export-csv" type="button">Export view CSV</button>
@@ -43,14 +51,14 @@
 </header>
 <section class="matrix-wrap">
   <h2>Opportunity matrix</h2>
-  <p class="sub">Each bubble is one protocol: across is TVL (log scale), up is growth quality, size is implied value, colour is risk. Pick a bubble to open its detail.</p>
+  <p class="sub">Each bubble is one protocol: across is TVL (log scale), up is growth quality, size is implied value, colour is risk. A ringed bubble is a growth outperformer — inside its own category, its growth percentile beats its TVL percentile by 30 points or more. Pick a bubble to open its detail.</p>
   <div id="matrix"></div>
 </section>
 <main>
   <section class="board-wrap">
     <table id="board">
       <thead>
-        <tr><th>#</th><th>Protocol</th><th>Category</th><th>Risk</th><th>Chains</th><th class="num">TVL</th><th class="num">7d</th><th class="num">Implied value</th></tr>
+        <tr><th>#</th><th>Protocol</th><th>Category</th><th>Risk</th><th>Chains</th><th class="num">Footprint</th><th class="num">TVL</th><th class="num">7d</th><th class="num">Implied value</th></tr>
       </thead>
       <tbody></tbody>
     </table>

@@ -73,6 +73,15 @@ footer h2 { font-size: 17px; }
 .risk-low { color: var(--accent); }
 #detail .note { color: var(--muted); font-size: 12px; }
 #cal-line { max-width: 880px; }
+.cal-panel { max-width: 880px; margin: 0 0 16px; }
+.cal-panel summary { cursor: pointer; color: var(--muted); font-size: 13px; }
+.cal-list { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.cal-list span {
+  background: var(--card); border: 1px solid var(--line); border-radius: 999px; padding: 2px 9px;
+  font-size: 12px; font-variant-numeric: tabular-nums;
+}
+.cal-list em { color: var(--muted); font-style: normal; }
+#matrix .dot-out { stroke: #16211c; stroke-width: 2; opacity: 0.95; }
 
 .controls button {
   font: inherit;

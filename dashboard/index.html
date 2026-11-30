@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Token Launch Radar — pre-token protocols ranked by implied value</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header>
+  <h1>Token Launch Radar</h1>
+  <p class="sub" id="meta-line">Loading the board…</p>
+  <p class="model-note">
+    Every protocol below records no token yet. The board ranks each by an <strong>implied value</strong>:
+    what its token would be worth if it issued one at the multiple its category usually carries,
+    adjusted for its 7-day TVL growth, the length of its record and how many chains it runs on.
+    implied = TVL × category multiple × growth × maturity × breadth — the model is stated in full
+    on every row's detail view, and it is this entry's own claim, not a prediction that a token will come.
+  </p>
+  <div class="controls">
+    <input id="q" type="search" placeholder="Filter by name, slug or chain…" aria-label="Filter protocols">
+    <select id="cat" aria-label="Filter by category"><option value="">All categories</option></select>
+    <label class="chk"><input id="watch-only" type="checkbox"> Watchlist only</label>
+    <span id="count" class="count"></span>
+  </div>
+</header>
+<main>
+  <section class="board-wrap">
+    <table id="board">
+      <thead>
+        <tr><th>#</th><th>Protocol</th><th>Category</th><th>Chains</th><th class="num">TVL</th><th class="num">7d</th><th class="num">Implied value</th></tr>
+      </thead>
+      <tbody></tbody>
+    </table>
+  </section>
+  <aside id="detail" aria-live="polite">
+    <p class="hint">Pick a row to see its record, the model's working and the farm plan.</p>
+  </aside>
+</main>
+<footer>
+  <h2>Already trading — the market's own values, not the model's</h2>
+  <div id="live" class="live"></div>
+  <p class="foot" id="foot-line"></p>
+</footer>
+<script src="../data.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

@@ -18,9 +18,13 @@
     into the ranking — times an <strong>implied value</strong>: what its token would be worth if it issued one at
     the proxy its category actually carries.
     implied = TVL × observed mcap/TVL proxy × growth × maturity × breadth × standing × credibility — the proxy is
-    <strong>measured</strong> from this snapshot's own trading protocols (shrunk toward the global median in log
-    space when a category's sample is thin), and it is an observed relationship among
+    <strong>measured</strong> from this snapshot's own trading protocols, and it is an observed relationship among
     protocols that already issued, not a prediction of what an unissued protocol's market cap will be.
+    In this version the proxy is <strong>size-conditional</strong>: a line, log market cap = category intercept +
+    slope × log TVL, fitted on those trading protocols, which had to beat the constant per-category proxy
+    out of sample under a rule registered in the README before it was allowed to serve; each row's multiple is
+    that line read at the row's own TVL. The calibration line below states the fitted slope and the comparison
+    that admitted it.
     Growth is the week's clipped log return after TVL-adjusted growth shrinkage toward its category median,
     so one wild week on a tiny TVL cannot dominate; maturity is a segmented utility with a discount for records
     that have gone quiet for years, and standing is the protocol's TVL percentile blended between its category and the field.
@@ -36,7 +40,7 @@
   </p>
   <p class="sub" id="cal-line"></p>
   <details class="cal-panel">
-    <summary>The observed mcap/TVL proxy by category — and the sample behind each one</summary>
+    <summary>The valuation proxy by category — and the sample behind each one</summary>
     <div id="cal-list" class="cal-list"></div>
   </details>
   <div class="controls">

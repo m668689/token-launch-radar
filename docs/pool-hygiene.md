@@ -22,23 +22,23 @@ A brand family is read off the slug alone: the first token of the slug after ver
 
 | slug | name | rule | family | detail |
 | --- | --- | --- | --- | --- |
-| exponent-risk-tranching | Exponent Risk Tranching | family-seat | exponent | seat kept by exponent-yield-exchange (rank value 2143773 over 163576) |
-| exponent-strategy-vaults | Exponent Strategy Vaults | family-seat | exponent | seat kept by exponent-yield-exchange (rank value 2143773 over 26261) |
-| felix-vaults | Felix Vaults | family-seat | felix | seat kept by felix-cdp (rank value 387460 over 179150) |
+| exponent-risk-tranching | Exponent Risk Tranching | family-seat | exponent | seat kept by exponent-yield-exchange (rank value 2096633 over 256359) |
+| exponent-strategy-vaults | Exponent Strategy Vaults | family-seat | exponent | seat kept by exponent-yield-exchange (rank value 2096633 over 51147) |
+| felix-vaults | Felix Vaults | family-seat | felix | seat kept by felix-cdp (rank value 558837 over 272901) |
 | flying-tulip-ftusd | Flying Tulip ftUSD | family-issued | flying | sibling flying-tulip-lend already records a market cap |
-| hylo-lsts | Hylo LSTs | family-seat | hylo | seat kept by hylo-protocol (rank value 651692 over 64270) |
-| hyperbeat-lst | Hyperbeat LST | family-seat | hyperbeat | seat kept by hyperbeat-earn (rank value 403160 over 44947) |
-| katana-pre-launch | Katana Pre-Launch | family-seat | katana | seat kept by katana-dex (rank value 434967 over 184763) |
+| hylo-lsts | Hylo LSTs | family-seat | hylo | seat kept by hylo-protocol (rank value 812712 over 152326) |
+| hyperbeat-lst | Hyperbeat LST | family-seat | hyperbeat | seat kept by hyperbeat-earn (rank value 505250 over 121169) |
+| katana-pre-launch | Katana Pre-Launch | family-seat | katana | seat kept by katana-dex (rank value 759693 over 272305) |
 | kava-mint | Kava Mint | family-issued | kava | sibling kava-lend already records a market cap |
 | manta-cedefi | Manta CeDeFi | family-issued | manta | sibling manta-pacific already records a market cap |
 | mantle-restaking | Mantle Restaking | family-issued | mantle | sibling mantle-bridge already records a market cap |
-| marginfi-lst | marginfi LST | family-seat | marginfi | seat kept by marginfi-lending (rank value 1258320 over 70418) |
+| marginfi-lst | marginfi LST | family-seat | marginfi | seat kept by marginfi-lending (rank value 1453119 over 226782) |
 | metalx-swap | MetalX Swap | family-issued | metalx | sibling metalx-lending already records a market cap |
-| plasma-saving-vaults | Plasma Saving Vaults | family-seat | plasma | seat kept by plasma-one (rank value 518336 over 141309) |
+| plasma-saving-vaults | Plasma Saving Vaults | family-seat | plasma | seat kept by plasma-one (rank value 606341 over 215661) |
 | polygon-zkevm-bridge | Polygon zkEVM Bridge | family-issued | polygon | sibling polygon-bridge already records a market cap |
 | starknet-btc-staking | Starknet BTC Staking | family-issued | starknet | sibling starknet-bridge already records a market cap |
-| stellar-amm | Stellar AMM | family-seat | stellar | seat kept by stellar-dex (rank value 251512 over 54531) |
-| ultrayield-vaults | UltraYield Vaults | family-seat | ultrayield | seat kept by ultrayield-curator (rank value 371550 over 67098) |
+| stellar-amm | Stellar AMM | family-seat | stellar | seat kept by stellar-dex (rank value 350295 over 94339) |
+| ultrayield-vaults | UltraYield Vaults | family-seat | ultrayield | seat kept by ultrayield-curator (rank value 367135 over 126600) |
 
 ## Every brand family the rule found (two or more members)
 

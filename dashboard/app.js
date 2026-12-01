@@ -53,9 +53,13 @@ function showDetail(r) {
   document.querySelectorAll('tbody tr').forEach((tr) => tr.classList.toggle('selected', tr.dataset.slug === r.slug));
   const d = $('detail');
   const multipleNote =
-    r.multiple_samples > 0
-      ? `measured: the observed median market cap ÷ TVL of ${r.multiple_samples} trading ${r.category || ''} protocol${r.multiple_samples === 1 ? '' : 's'} in this snapshot — an observed relationship, not a prediction`
-      : `the global observed median of ${R.calibration.sample_size} trading protocols — no trading sample in this category`;
+    R.calibration.size_adopted
+      ? r.multiple_samples > 0
+        ? `measured: read off the size-conditional line (log market cap = category intercept + ${R.calibration.size_b} × log TVL) fitted on the ${r.multiple_samples} trading ${r.category || ''} protocol${r.multiple_samples === 1 ? '' : 's'} in this snapshot, at this row's TVL — an observed relationship, not a prediction`
+        : `read off the size-conditional line's global intercept (slope ${R.calibration.size_b}), fitted on ${R.calibration.sample_size} trading protocols — no trading sample in this category`
+      : r.multiple_samples > 0
+        ? `measured: the observed median market cap ÷ TVL of ${r.multiple_samples} trading ${r.category || ''} protocol${r.multiple_samples === 1 ? '' : 's'} in this snapshot — an observed relationship, not a prediction`
+        : `the global observed median of ${R.calibration.sample_size} trading protocols — no trading sample in this category`;
   d.innerHTML = `
     <h2>${r.name}${watch.has(r.slug) ? '<span class="badge">watchlist</span>' : ''}</h2>
     <div class="sub">${r.slug} · records no token yet · risk <span class="risk risk-${r.risk_level}">${r.risk_level}</span></div>
@@ -217,9 +221,11 @@ function init() {
   $('meta-line').textContent =
     `${R.board_size} pre-token protocols ranked (${R.watchlist_size} on the house watchlist, ${R.early_size} early finds below its floor) · data as of ${R.as_of} · ${R.source} · model ${R.model_version}`;
   $('cal-line').textContent =
-    `The observed mcap/TVL proxy is measured, not chosen: ${cal.sample_size} protocols in this snapshot already trade with a recorded market cap, and their median market cap is ${cal.global_multiple}× TVL across ${cal.categories_measured} categories. Each category's proxy is its own median, shrunk toward that global figure in log space when its sample is thin — an observed relationship among issued protocols, not a prediction of an unissued one's market cap. One caveat the scale check exposed: among the largest issued protocols the observed ratio falls sharply, so at the very large end the constant proxy most likely overstates (the README's scale check has the decile table).` +
+    (cal.size_adopted
+      ? `The valuation proxy is measured, not chosen — and in this version it is size-conditional: ${cal.sample_size} protocols in this snapshot already trade with a recorded market cap, and a line fitted on them (log market cap = a per-category intercept + slope × log TVL, slope ${cal.size_b}, bootstrap 95% CI [${cal.size_b_ci[0]}, ${cal.size_b_ci[1]}]) beat the constant per-category proxy out of sample (log-RMSE ${cal.oof_rmse_size} against ${cal.oof_rmse_constant}), the comparison the README registered before the fit. Each row's multiple is that line read at the row's own TVL (clipped to the calibration range, band [0.02, 1.5]); the category list below shows each category's multiple at its own median calibration TVL, and the figure after "global" is the line at the whole sample's median TVL, ${cal.global_multiple}×. An observed relationship among issued protocols, not a prediction of an unissued one's market cap.`
+      : `The observed mcap/TVL proxy is measured, not chosen: ${cal.sample_size} protocols in this snapshot already trade with a recorded market cap, and their median market cap is ${cal.global_multiple}× TVL across ${cal.categories_measured} categories. Each category's proxy is its own median, shrunk toward that global figure in log space when its sample is thin — an observed relationship among issued protocols, not a prediction of an unissued one's market cap. One caveat the scale check exposed: among the largest issued protocols the observed ratio falls sharply, so at the very large end the constant proxy most likely overstates (the README's scale check has the decile table).`) +
     (R.propensity
-      ? ` The launch propensity cleared its pre-registered bar: stratified 5-fold CV AUC ${R.propensity.cv_auc} against a required ${R.propensity.threshold} (leave-one-category-out AUC ${R.propensity.loco_auc}), so the ranking key is propensity × implied value. It measures resemblance to protocols that already issued — not a probability that any one of these will.`
+      ? ` The launch propensity cleared its pre-registered bar: stratified 5-fold CV AUC ${R.propensity.cv_auc} against a required ${R.propensity.threshold} (bootstrap 95% CI [${R.propensity.cv_auc_ci[0]}, ${R.propensity.cv_auc_ci[1]}] — the interval straddles the bar, and the registered rule judges the point estimate; leave-one-category-out AUC ${R.propensity.loco_auc}), so the ranking key is propensity × implied value. It measures resemblance to protocols that already issued — not a probability that any one of these will.`
       : '');
   $('cal-list').innerHTML = (R.multiples || [])
     .map((m) => `<span>${m.category} ×${m.multiple} <em>(n=${m.samples})</em></span>`)

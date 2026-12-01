@@ -1,4 +1,4 @@
-// The radar's valuation model, version 4: one sealed snapshot in, one ranked board out.
+// The radar's valuation model, version 4.1: one sealed snapshot in, one ranked board out.
 //
 // Every figure on the board is derived from the snapshot's own fields and nothing else:
 // no clock, no randomness, no network, so two runs over the same snapshot are byte-identical.
@@ -24,6 +24,14 @@
 //                       already issued, not a prediction of what an unissued protocol's
 //                       market cap will be. Multiples are rounded to 4 decimals at
 //                       measurement, so the printed multiple reproduces the printed base.
+//                       Version 4.1 lets a size-conditional challenger replace this
+//                       constant per category — log(mcap) = a_category + b · log(TVL),
+//                       the multiple read off the fitted line at the protocol's own
+//                       TVL — but only on the pre-registered evidence that it predicts
+//                       held-out issuers better (see measureValuation and README
+//                       Rule B); when it serves, the per-row multiple below is that
+//                       line's value at the row's TVL, and the table's calibration
+//                       records the slope and the comparison that admitted it.
 //   growth_multiplier   a log-return on the 7-day TVL change, clipped to the ratio band
 //                       [0.5, 2], so one wild week cannot dominate: 1 + 0.45 x ln(ratio) /
 //                       ln(2) — taken not on the raw clipped return but on the return
@@ -151,6 +159,11 @@ export const MODEL = {
   propensity_steps: 5000,
   propensity_folds: 5,
   propensity_auc_threshold: 0.6,
+  size_prior_tau: 0.25,
+  size_bootstrap_reps: 2000,
+  size_fold_bootstrap_reps: 500,
+  size_seed: 20261201,
+  size_intercept_shrink_k: 6,
 } as const;
 
 /** The five-dimension radar score's weights: configurable, published, and summing to 1. */
@@ -163,7 +176,7 @@ export const SCORE_WEIGHTS = {
 } as const;
 
 /** This entry's model label, printed on the dashboard. */
-export const MODEL_VERSION = 'radar-xc-4';
+export const MODEL_VERSION = 'radar-xc-4.1';
 
 /** How many pre-token protocols below the watchlist floor join the board, highest rank value first. */
 export const EARLY_ROWS = 160;
@@ -182,6 +195,14 @@ export interface Calibration {
   global_multiple: number;
   sample_size: number;
   categories_measured: number;
+  /** Version 4.1: whether the size-conditional valuation (below) is the one in force. */
+  size_adopted?: boolean;
+  /** The shrunk log-log slope the size-conditional valuation uses, with its bootstrap interval. */
+  size_b?: number;
+  size_b_ci?: [number, number];
+  /** The pre-registered adoption comparison: out-of-fold log-RMSE, constant vs size-conditional. */
+  oof_rmse_constant?: number;
+  oof_rmse_size?: number;
 }
 
 /** The measured multiples for one snapshot: by category, plus the global fallback. */
@@ -189,6 +210,8 @@ export interface MultipleTable {
   byCategory: Map<string, CategoryMultiple>;
   global: CategoryMultiple;
   calibration: Calibration;
+  /** The size-conditional challenger (version 4.1), attached by measureValuation when it was fitted. */
+  size?: SizeValuation;
 }
 
 function median(sorted: number[]): number {
@@ -261,6 +284,8 @@ export interface MultipleOptions {
   shrink?: 'geometric' | 'linear';
   /** A category whose samples are left out of the calibration entirely (leave-one-out audit). */
   excludeCategory?: string;
+  /** Audit variant: no per-category multiples at all — every protocol reads the global figure. */
+  forceGlobal?: boolean;
 }
 
 function statisticOf(sorted: number[], kind: 'median' | 'log-median' | 'trimmed-mean'): number {
@@ -312,6 +337,7 @@ export function measureMultiples(snapshot: Snapshot, opts: MultipleOptions = {})
   const clampMultiple = (n: number) => round4(Math.min(hi, Math.max(lo, n)));
   const byCategory = new Map<string, CategoryMultiple>();
   for (const [category, ratios] of ratiosByCategory) {
+    if (opts.forceGlobal === true) break;
     if (opts.excludeCategory !== undefined && category === opts.excludeCategory) continue;
     ratios.sort((a, b) => a - b);
     const local = statisticOf(ratios, statistic);
@@ -334,12 +360,280 @@ export function measureMultiples(snapshot: Snapshot, opts: MultipleOptions = {})
 }
 
 /** The multiple one protocol is scored with: its category's measured value, else the global. */
-function multipleFor(p: SnapshotProtocol, table: MultipleTable): CategoryMultiple {
+export function multipleFor(p: SnapshotProtocol, table: MultipleTable): CategoryMultiple {
+  const samples =
+    p.category !== null && table.byCategory.has(p.category) ? table.byCategory.get(p.category)!.samples : table.global.samples;
+  if (table.size !== undefined && table.size.adopted) {
+    return { multiple: round4(sizeMultipleRaw(table.size, p)), samples };
+  }
   if (p.category !== null) {
     const measured = table.byCategory.get(p.category);
     if (measured !== undefined) return measured;
   }
   return table.global;
+}
+
+// ---------------------------------------------------------------------------
+// The size-conditional valuation (version 4.1): the constant multiple's
+// registered challenger. The scale check in the README showed the observed
+// mcap/TVL ratio collapsing across the top TVL deciles, so this model prices a
+// protocol off a line instead of a constant:
+//
+//   log(mcap) = a_category + b · log(TVL)
+//
+// fitted on the same calibration sample the constant multiple is measured from
+// (the protocols that already trade). The slope b is a two-pass Theil–Sen
+// estimate — pooled, then on category-demeaned log market cap — shrunk toward 1
+// by precision weighting against a fixed prior scale (tau = 0.25), with the
+// bootstrap standard error of b as the data's precision. Each category
+// intercept is the median residual at the shrunk slope, pulled toward the
+// global median residual with k = 6. A protocol's multiple is read off the line
+// at its own TVL, with the TVL clipped to the calibration sample's [p5, p95]
+// before the line is read — outside the range the sample measured, the multiple
+// stops moving rather than extrapolating — and clamped to the same [0.02, 1.5]
+// band the constant multiple uses.
+//
+// Adoption was registered before the fit (README, Rule B): both models are
+// refit inside slug-dealt 5-fold cross-validation over the calibration sample,
+// and the size-conditional form is adopted only if its out-of-fold log-RMSE is
+// strictly smaller than the constant multiple's. The verdict travels with the
+// table either way.
+// ---------------------------------------------------------------------------
+
+/** A fitted size-conditional valuation, with the evidence that decided its adoption. */
+export interface SizeValuation {
+  /** The Theil–Sen slope before shrinkage. */
+  bRaw: number;
+  /** The shrunk slope the valuation uses. */
+  b: number;
+  /** The bootstrap standard error of the slope. */
+  bSe: number;
+  /** The bootstrap percentile 95% interval of the slope. */
+  bCi: [number, number];
+  /** Per-category intercepts in log space, shrunk toward the global intercept. */
+  intercepts: Map<string, number>;
+  /** The global intercept: the median residual at the shrunk slope. */
+  globalIntercept: number;
+  /** Calibration samples per category. */
+  samplesByCategory: Map<string, number>;
+  /** The median calibration TVL per category, for the dashboard's calibration panel. */
+  categoryMedianTvl: Map<string, number>;
+  globalMedianTvl: number;
+  tvlP5: number;
+  tvlP95: number;
+  samples: number;
+  /** Out-of-fold log-RMSE of the constant multiple on the same folds (NaN when the audit skipped it). */
+  oofRmseConstant: number;
+  /** Out-of-fold log-RMSE of this size-conditional form. */
+  oofRmseSize: number;
+  /** Whether this valuation is the one in force. */
+  adopted: boolean;
+}
+
+/** The calibration sample both valuations are measured from: a recorded positive market cap over a positive TVL. */
+export function calibrationRows(snapshot: Snapshot): SnapshotProtocol[] {
+  return snapshot.protocols.filter((p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0);
+}
+
+/** The Theil–Sen slope of y on x: the median pairwise slope, skipping vertical pairs. */
+function theilSen(xs: number[], ys: number[]): number {
+  const slopes: number[] = [];
+  for (let i = 0; i < xs.length; i++) {
+    for (let j = i + 1; j < xs.length; j++) {
+      const dx = xs[j]! - xs[i]!;
+      if (dx !== 0) slopes.push((ys[j]! - ys[i]!) / dx);
+    }
+  }
+  if (slopes.length === 0) return 1;
+  slopes.sort((a, b) => a - b);
+  return median(slopes);
+}
+
+/** One two-pass Theil–Sen slope for log(mcap) on log(TVL): pooled, then on category-demeaned log market cap. */
+function sizeSlope(rows: SnapshotProtocol[]): number {
+  const xs = rows.map((p) => Math.log(p.tvl_usd));
+  const ys = rows.map((p) => Math.log(p.mcap_usd!));
+  const b1 = theilSen(xs, ys);
+  const residByCat = new Map<string, number[]>();
+  const residAll: number[] = [];
+  rows.forEach((p, i) => {
+    const r = ys[i]! - b1 * xs[i]!;
+    residAll.push(r);
+    const key = p.category ?? '';
+    const list = residByCat.get(key) ?? [];
+    list.push(r);
+    residByCat.set(key, list);
+  });
+  const sortedAll = [...residAll].sort((a, b) => a - b);
+  const globalMed = median(sortedAll);
+  const catMed = new Map<string, number>();
+  for (const [key, list] of residByCat) catMed.set(key, median([...list].sort((a, b) => a - b)));
+  const demeaned = rows.map((p, i) => ys[i]! - (catMed.get(p.category ?? '') ?? globalMed));
+  return theilSen(xs, demeaned);
+}
+
+/** Fit the size-conditional valuation on calibration rows: slope, its bootstrap, shrunk intercepts. */
+export function fitSizeValuation(
+  rows: SnapshotProtocol[],
+  opts: { bootstrapReps?: number; seed?: number } = {},
+): Omit<SizeValuation, 'oofRmseConstant' | 'oofRmseSize' | 'adopted'> {
+  const reps = opts.bootstrapReps ?? MODEL.size_bootstrap_reps;
+  const seed = opts.seed ?? MODEL.size_seed;
+  const bRaw = sizeSlope(rows);
+  const rand = mulberry32(seed);
+  const boots: number[] = [];
+  for (let r = 0; r < reps; r++) {
+    const sample: SnapshotProtocol[] = [];
+    for (let i = 0; i < rows.length; i++) sample.push(rows[Math.floor(rand() * rows.length)]!);
+    boots.push(sizeSlope(sample));
+  }
+  boots.sort((a, b) => a - b);
+  const bMean = boots.reduce((s, v) => s + v, 0) / Math.max(1, boots.length);
+  const bSe = Math.sqrt(boots.reduce((s, v) => s + (v - bMean) ** 2, 0) / Math.max(1, boots.length));
+  const tau = MODEL.size_prior_tau;
+  const b =
+    bSe > 0 && Number.isFinite(bSe)
+      ? (bRaw / (bSe * bSe) + 1 / (tau * tau)) / (1 / (bSe * bSe) + 1 / (tau * tau))
+      : bRaw;
+  const residuals = rows.map((p) => Math.log(p.mcap_usd!) - b * Math.log(p.tvl_usd));
+  const globalIntercept = median([...residuals].sort((a, b) => a - b));
+  const residByCat = new Map<string, number[]>();
+  const tvlByCat = new Map<string, number[]>();
+  const samplesByCategory = new Map<string, number>();
+  rows.forEach((p, i) => {
+    if (p.category === null) return;
+    const rl = residByCat.get(p.category) ?? [];
+    rl.push(residuals[i]!);
+    residByCat.set(p.category, rl);
+    const tl = tvlByCat.get(p.category) ?? [];
+    tl.push(p.tvl_usd);
+    tvlByCat.set(p.category, tl);
+    samplesByCategory.set(p.category, (samplesByCategory.get(p.category) ?? 0) + 1);
+  });
+  const k = MODEL.size_intercept_shrink_k;
+  const intercepts = new Map<string, number>();
+  const categoryMedianTvl = new Map<string, number>();
+  for (const [category, list] of residByCat) {
+    const med = median([...list].sort((a, b) => a - b));
+    intercepts.set(category, (list.length * med + k * globalIntercept) / (list.length + k));
+    categoryMedianTvl.set(category, median([...tvlByCat.get(category)!].sort((a, b) => a - b)));
+  }
+  const tvls = rows.map((p) => p.tvl_usd).sort((a, b) => a - b);
+  return {
+    bRaw,
+    b,
+    bSe,
+    bCi: [quantile(boots, 0.025), quantile(boots, 0.975)],
+    intercepts,
+    globalIntercept,
+    samplesByCategory,
+    categoryMedianTvl,
+    globalMedianTvl: median(tvls),
+    tvlP5: quantile(tvls, 0.05),
+    tvlP95: quantile(tvls, 0.95),
+    samples: rows.length,
+  };
+}
+
+/** The size-conditional multiple for one protocol, unrounded: the fitted line read at its (clipped) TVL, band-clamped. */
+export function sizeMultipleRaw(fit: Omit<SizeValuation, 'oofRmseConstant' | 'oofRmseSize' | 'adopted'>, p: SnapshotProtocol): number {
+  const a = (p.category !== null ? fit.intercepts.get(p.category) : undefined) ?? fit.globalIntercept;
+  const t = Math.min(fit.tvlP95, Math.max(fit.tvlP5, Math.max(1, p.tvl_usd)));
+  const eff = Math.exp(a + (fit.b - 1) * Math.log(t));
+  return Math.min(MODEL.multiple_max, Math.max(MODEL.multiple_min, eff));
+}
+
+/**
+ * The registered adoption comparison: slug-dealt 5-fold cross-validation over the
+ * calibration sample, both valuations refit per fold (the fold-internal slope
+ * shrinkage uses fewer bootstrap resamples, same prior), pooled out-of-fold
+ * log-RMSE for each.
+ */
+export function valuationOof(snapshot: Snapshot, multipleOpts: MultipleOptions = {}): { constant: number; size: number } {
+  const rows = [...calibrationRows(snapshot)].sort((a, b) => (a.slug < b.slug ? -1 : 1));
+  const folds = MODEL.propensity_folds;
+  let constSq = 0;
+  let sizeSq = 0;
+  let n = 0;
+  for (let f = 0; f < folds; f++) {
+    const train = rows.filter((_, i) => i % folds !== f);
+    const held = rows.filter((_, i) => i % folds === f);
+    if (held.length === 0) continue;
+    const trainSnapshot: Snapshot = { ...snapshot, protocols: train };
+    const table = measureMultiples(trainSnapshot, multipleOpts);
+    const fit = fitSizeValuation(train, { bootstrapReps: MODEL.size_fold_bootstrap_reps, seed: MODEL.size_seed + f });
+    for (const p of held) {
+      const y = Math.log(p.mcap_usd!);
+      const predConst = Math.log(Math.max(1, p.tvl_usd * multipleFor(p, table).multiple));
+      const predSize = Math.log(Math.max(1, p.tvl_usd * sizeMultipleRaw(fit, p)));
+      constSq += (y - predConst) ** 2;
+      sizeSq += (y - predSize) ** 2;
+      n++;
+    }
+  }
+  return { constant: Math.sqrt(constSq / Math.max(1, n)), size: Math.sqrt(sizeSq / Math.max(1, n)) };
+}
+
+const valuationCache = new WeakMap<Snapshot, Map<string, MultipleTable>>();
+
+/**
+ * Measure the valuation the board is scored with: the constant multiple, the
+ * size-conditional challenger fitted beside it, and the registered adoption rule
+ * applied (mode 'size' forces the challenger, for audits; 'auto' follows the
+ * rule). Cached per snapshot and options — the function is pure, and the audit
+ * tooling re-runs the board many times over one snapshot.
+ */
+export function measureValuation(
+  snapshot: Snapshot,
+  multipleOpts: MultipleOptions = {},
+  mode: 'auto' | 'size' = 'auto',
+  opts: { bootstrapReps?: number; skipOof?: boolean } = {},
+): MultipleTable {
+  const key = JSON.stringify([multipleOpts, mode, opts.bootstrapReps ?? null, opts.skipOof === true]);
+  let perSnapshot = valuationCache.get(snapshot);
+  if (perSnapshot === undefined) {
+    perSnapshot = new Map();
+    valuationCache.set(snapshot, perSnapshot);
+  }
+  const cached = perSnapshot.get(key);
+  if (cached !== undefined) return cached;
+  const table = measureMultiples(snapshot, multipleOpts);
+  const rows = calibrationRows(snapshot);
+  if (rows.length >= 10) {
+    const fit = fitSizeValuation(rows, { bootstrapReps: opts.bootstrapReps });
+    const oof = opts.skipOof === true ? { constant: Number.NaN, size: Number.NaN } : valuationOof(snapshot, multipleOpts);
+    const adopted = mode === 'size' ? true : oof.size < oof.constant;
+    const size: SizeValuation = { ...fit, oofRmseConstant: oof.constant, oofRmseSize: oof.size, adopted };
+    table.size = size;
+    table.calibration.size_adopted = adopted;
+    table.calibration.size_b = Math.round(fit.b * 10000) / 10000;
+    table.calibration.size_b_ci = [Math.round(fit.bCi[0] * 10000) / 10000, Math.round(fit.bCi[1] * 10000) / 10000];
+    table.calibration.oof_rmse_constant = Math.round(oof.constant * 10000) / 10000;
+    table.calibration.oof_rmse_size = Math.round(oof.size * 10000) / 10000;
+    if (adopted) {
+      const atGlobalMedian: SnapshotProtocol = {
+        slug: '',
+        name: '',
+        category: null,
+        chains: [],
+        tvl_usd: fit.globalMedianTvl,
+        change_7d: null,
+        mcap_usd: null,
+        listed_at: null,
+        gecko_id: null,
+        symbol: null,
+      };
+      table.calibration.global_multiple = round4(sizeMultipleRaw(size, atGlobalMedian));
+      for (const [category, entry] of table.byCategory) {
+        const medTvl = fit.categoryMedianTvl.get(category);
+        if (medTvl !== undefined) {
+          entry.multiple = round4(sizeMultipleRaw(size, { ...atGlobalMedian, category, tvl_usd: medTvl }));
+        }
+      }
+    }
+  }
+  perSnapshot.set(key, table);
+  return table;
 }
 
 // ---------------------------------------------------------------------------
@@ -363,6 +657,32 @@ function multipleFor(p: SnapshotProtocol, table: MultipleTable): CategoryMultipl
 // are recomputed inside every training fold, so no held-out label leaks into a
 // fold's features; the age imputation median uses record dates only, never labels.
 // ---------------------------------------------------------------------------
+
+/** The deterministic PRNG the bootstrap and backtest audits use: mulberry32, seeded, so every resample is reproducible. */
+export function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/** A percentile bootstrap 95% interval for an AUC, over resamples of the scored pairs (fixed seed, so it reproduces). */
+export function bootstrapAucCi(scored: { score: number; y: number }[], reps = 2000, seed = 20261201): { lo: number; hi: number } {
+  if (scored.length === 0) return { lo: 0.5, hi: 0.5 };
+  const rand = mulberry32(seed);
+  const aucs: number[] = [];
+  for (let r = 0; r < reps; r++) {
+    const sample: { score: number; y: number }[] = [];
+    for (let i = 0; i < scored.length; i++) sample.push(scored[Math.floor(rand() * scored.length)]!);
+    aucs.push(aucOf(sample));
+  }
+  aucs.sort((a, b) => a - b);
+  return { lo: quantile(aucs, 0.025), hi: quantile(aucs, 0.975) };
+}
 
 /** Whether a protocol's record says it already issued: a positive market cap is recorded. */
 export function hasIssued(p: SnapshotProtocol): boolean {
@@ -391,6 +711,8 @@ export interface TrainedPropensity {
   rateRows: SnapshotProtocol[];
   globalRate: number;
   medianAgeDays: number;
+  /** Audit variant: score every row at the global issuance rate, dropping the category-rate feature. */
+  noCategoryRate: boolean;
 }
 
 function rawPropensityFeatures(p: SnapshotProtocol, medianAgeDays: number, rate: number, asOf: string): number[] {
@@ -398,10 +720,16 @@ function rawPropensityFeatures(p: SnapshotProtocol, medianAgeDays: number, rate:
   return [Math.log(Math.max(1, p.tvl_usd)), Math.log(1 + age / 365.25), rate];
 }
 
-function trainPropensityOn(rows: SnapshotProtocol[], asOf: string, medianAgeDays: number): TrainedPropensity {
+export function trainPropensityOn(
+  rows: SnapshotProtocol[],
+  asOf: string,
+  medianAgeDays: number,
+  opts: { noCategoryRate?: boolean } = {},
+): TrainedPropensity {
   const positives = rows.filter(hasIssued).length;
   const globalRate = rows.length > 0 ? positives / rows.length : 0;
-  const raws = rows.map((p) => rawPropensityFeatures(p, medianAgeDays, issuanceRate(rows, p.category, globalRate), asOf));
+  const rateOf = (p: SnapshotProtocol) => (opts.noCategoryRate === true ? globalRate : issuanceRate(rows, p.category, globalRate));
+  const raws = rows.map((p) => rawPropensityFeatures(p, medianAgeDays, rateOf(p), asOf));
   const mean = [0, 1, 2].map((j) => raws.reduce((a, r) => a + r[j]!, 0) / Math.max(1, raws.length));
   const std = [0, 1, 2].map((j) => {
     const v = raws.reduce((a, r) => a + (r[j]! - mean[j]!) ** 2, 0) / Math.max(1, raws.length);
@@ -428,12 +756,12 @@ function trainPropensityOn(rows: SnapshotProtocol[], asOf: string, medianAgeDays
     for (let j = 1; j < 5; j++) grad[j]! += (MODEL.propensity_l2 / n) * w[j]!;
     for (let j = 0; j < 5; j++) w[j]! -= MODEL.propensity_step_size * grad[j]!;
   }
-  return { weights: w, mean, std, rateRows: rows, globalRate, medianAgeDays };
+  return { weights: w, mean, std, rateRows: rows, globalRate, medianAgeDays, noCategoryRate: opts.noCategoryRate === true };
 }
 
 /** One protocol's propensity under a trained model: a probability-shaped resemblance score in (0, 1). */
 export function propensityScore(model: TrainedPropensity, p: SnapshotProtocol, asOf: string): number {
-  const rate = issuanceRate(model.rateRows, p.category, model.globalRate);
+  const rate = model.noCategoryRate ? model.globalRate : issuanceRate(model.rateRows, p.category, model.globalRate);
   const raw = rawPropensityFeatures(p, model.medianAgeDays, rate, asOf);
   const z = [0, 1, 2].map((j) => (raw[j]! - model.mean[j]!) / model.std[j]!);
   const x = [1, z[0]!, z[1]!, z[2]!, z[0]! * z[1]!];
@@ -475,6 +803,18 @@ export interface PropensityResult {
   positives: number;
   weights: number[];
   score: Map<string, number>;
+  /** The out-of-fold scored pairs behind cvAuc (fold order, then snapshot order): the bootstrap's input. */
+  cvScored: { score: number; y: number }[];
+  /** The pooled leave-one-category-out scored pairs behind locoAuc. */
+  locoScored: { score: number; y: number }[];
+}
+
+/** Audit switches for the propensity model: neither changes the production defaults. */
+export interface PropensityOptions {
+  /** Skip the leave-one-category-out pooling (a reporting validation; it never feeds a score). */
+  skipLoco?: boolean;
+  /** Drop the category issuance-rate feature, scoring every row at the global rate. */
+  noCategoryRate?: boolean;
 }
 
 /**
@@ -482,11 +822,16 @@ export interface PropensityResult {
  * assigned deterministically — positives and negatives each sorted by slug and dealt
  * round-robin into five folds — so the reported AUCs are reproducible byte for byte.
  */
-export function propensityModel(snapshot: Snapshot, threshold: number = MODEL.propensity_auc_threshold): PropensityResult {
+export function propensityModel(
+  snapshot: Snapshot,
+  threshold: number = MODEL.propensity_auc_threshold,
+  opts: PropensityOptions = {},
+): PropensityResult {
   const rows = snapshot.protocols;
   const ages = rows.map((p) => ageDays(snapshot.as_of, p.listed_at)).filter((a): a is number => a !== null).sort((a, b) => a - b);
   const medianAgeDays = ages.length > 0 ? median(ages) : 0;
-  const production = trainPropensityOn(rows, snapshot.as_of, medianAgeDays);
+  const trainOpts = { noCategoryRate: opts.noCategoryRate === true };
+  const production = trainPropensityOn(rows, snapshot.as_of, medianAgeDays, trainOpts);
   const score = new Map<string, number>();
   for (const p of rows) score.set(p.slug, propensityScore(production, p, snapshot.as_of));
 
@@ -499,7 +844,7 @@ export function propensityModel(snapshot: Snapshot, threshold: number = MODEL.pr
   const cvScored: { score: number; y: number }[] = [];
   for (let f = 0; f < MODEL.propensity_folds; f++) {
     const train = rows.filter((p) => foldOf.get(p.slug) !== f);
-    const model = trainPropensityOn(train, snapshot.as_of, medianAgeDays);
+    const model = trainPropensityOn(train, snapshot.as_of, medianAgeDays, trainOpts);
     for (const p of rows) {
       if (foldOf.get(p.slug) !== f) continue;
       cvScored.push({ score: propensityScore(model, p, snapshot.as_of), y: hasIssued(p) ? 1 : 0 });
@@ -510,12 +855,14 @@ export function propensityModel(snapshot: Snapshot, threshold: number = MODEL.pr
   const categories = [...new Set(rows.map((p) => p.category).filter((c): c is string => c !== null))].sort();
   const locoScored: { score: number; y: number }[] = [];
   let locoCategories = 0;
-  for (const c of categories) {
-    const held = rows.filter((p) => p.category === c);
-    if (!held.some(hasIssued) || held.every(hasIssued)) continue;
-    locoCategories++;
-    const model = trainPropensityOn(rows.filter((p) => p.category !== c), snapshot.as_of, medianAgeDays);
-    for (const p of held) locoScored.push({ score: propensityScore(model, p, snapshot.as_of), y: hasIssued(p) ? 1 : 0 });
+  if (opts.skipLoco !== true) {
+    for (const c of categories) {
+      const held = rows.filter((p) => p.category === c);
+      if (!held.some(hasIssued) || held.every(hasIssued)) continue;
+      locoCategories++;
+      const model = trainPropensityOn(rows.filter((p) => p.category !== c), snapshot.as_of, medianAgeDays, trainOpts);
+      for (const p of held) locoScored.push({ score: propensityScore(model, p, snapshot.as_of), y: hasIssued(p) ? 1 : 0 });
+    }
   }
   const locoAuc = aucOf(locoScored);
 
@@ -527,6 +874,8 @@ export function propensityModel(snapshot: Snapshot, threshold: number = MODEL.pr
     positives: positives.length,
     weights: production.weights,
     score,
+    cvScored,
+    locoScored,
   };
 }
 
@@ -913,6 +1262,9 @@ export interface PropensitySummary {
   cv_auc: number;
   loco_auc: number;
   threshold: number;
+  /** Bootstrap 95% intervals for the two AUCs (2,000 resamples of the scored pairs, fixed seed). */
+  cv_auc_ci: [number, number];
+  loco_auc_ci: [number, number];
 }
 
 /** Everything the dashboard renders. */
@@ -1363,6 +1715,14 @@ export interface BuildOptions {
   multiples?: MultipleOptions;
   /** The CV-AUC bar the propensity must clear to enter the ranking; the audit turns it. */
   propensityThreshold?: number;
+  /** Audit switches for the propensity model (defaults are the production form). */
+  propensityOpts?: PropensityOptions;
+  /** Which valuation the board is scored with: the registered adoption rule, or a forced form for audits. */
+  valuation?: 'auto' | 'constant' | 'size';
+  /** Bootstrap resamples for the size-conditional fit (audits may lower it; production uses the model constant). */
+  valuationBootstrapReps?: number;
+  /** Skip the adoption comparison (the backtest uses the form the real snapshot already decided). */
+  valuationSkipOof?: boolean;
 }
 
 interface ScoredBoard {
@@ -1373,9 +1733,43 @@ interface ScoredBoard {
   hygiene: HygieneRemoval[];
 }
 
-function buildBoardScored(snapshot: Snapshot, opts: BuildOptions = {}): ScoredBoard {
-  const table = measureMultiples(snapshot, opts.multiples);
-  const propensity = propensityModel(snapshot, opts.propensityThreshold);
+/** One scored candidate: the protocol, its scoring context, its valuation working and its rank value. */
+export interface ScoredCandidate {
+  p: SnapshotProtocol;
+  standing: { pct: number; scope: StandingScope };
+  growth: GrowthInfo;
+  chain: ChainInfo;
+  v: ReturnType<typeof scoreProtocol>;
+  prop: number;
+  rankValue: number;
+}
+
+/** Every candidate scored, split by hygiene: the shared core the board and the audit tools rank from. */
+export interface CandidateScoring {
+  table: MultipleTable;
+  propensity: PropensityResult;
+  scored: ScoredCandidate[];
+  kept: ScoredCandidate[];
+  removed: HygieneRemoval[];
+  isEarly: Set<string>;
+}
+
+/**
+ * Score every board candidate and apply hygiene. This is the production pipeline up
+ * to the seat-filling: the board builder seats from it, and the diagnostics and
+ * backtest tools rank the same kept candidates under variant keys, so a tool can
+ * never drift from the program it audits.
+ */
+export function scoreCandidates(snapshot: Snapshot, opts: BuildOptions = {}): CandidateScoring {
+  const valuation = opts.valuation ?? 'auto';
+  const table =
+    valuation === 'constant'
+      ? measureMultiples(snapshot, opts.multiples)
+      : measureValuation(snapshot, opts.multiples, valuation, {
+          bootstrapReps: opts.valuationBootstrapReps,
+          skipOof: opts.valuationSkipOof,
+        });
+  const propensity = propensityModel(snapshot, opts.propensityThreshold, opts.propensityOpts);
   const universe = snapshot.protocols.filter(isRankable);
   const standings = categoryPercentiles(universe);
   const growthCtx = growthContext(universe);
@@ -1416,8 +1810,6 @@ function buildBoardScored(snapshot: Snapshot, opts: BuildOptions = {}): ScoredBo
     return { standing, growthPct: growth.growthPct, onWatchlist: watchSet.has(p.slug), growth, chain };
   };
 
-  const byRankValue = (a: { rankValue: number; p: SnapshotProtocol }, b: { rankValue: number; p: SnapshotProtocol }) =>
-    b.rankValue - a.rankValue || (a.p.slug < b.p.slug ? -1 : 1);
   const scoredAll = candidates.map((p) => {
     const ctx = ctxFor(p);
     const v = scoreProtocol(p, snapshot.as_of, table, ctx);
@@ -1426,6 +1818,13 @@ function buildBoardScored(snapshot: Snapshot, opts: BuildOptions = {}): ScoredBo
     return { p, standing: ctx.standing, growth: ctx.growth, chain: ctx.chain, v, prop, rankValue };
   });
   const { kept, removed } = applyHygiene(snapshot, scoredAll);
+  return { table, propensity, scored: scoredAll, kept, removed, isEarly };
+}
+
+function buildBoardScored(snapshot: Snapshot, opts: BuildOptions = {}): ScoredBoard {
+  const { table, propensity, kept, removed, isEarly } = scoreCandidates(snapshot, opts);
+  const byRankValue = (a: { rankValue: number; p: SnapshotProtocol }, b: { rankValue: number; p: SnapshotProtocol }) =>
+    b.rankValue - a.rankValue || (a.p.slug < b.p.slug ? -1 : 1);
   const keptWatch = kept.filter((c) => !isEarly.has(c.p.slug));
   const keptEarly = kept.filter((c) => isEarly.has(c.p.slug)).sort(byRankValue);
   const seatedEarly = keptEarly.slice(0, EARLY_ROWS);
@@ -1535,6 +1934,14 @@ export function buildRadar(snapshot: Snapshot, opts: BuildOptions = {}): { board
       cv_auc: round4(propensity.cvAuc),
       loco_auc: round4(propensity.locoAuc),
       threshold: opts.propensityThreshold ?? MODEL.propensity_auc_threshold,
+      cv_auc_ci: (() => {
+        const ci = bootstrapAucCi(propensity.cvScored);
+        return [round4(ci.lo), round4(ci.hi)] as [number, number];
+      })(),
+      loco_auc_ci: (() => {
+        const ci = bootstrapAucCi(propensity.locoScored);
+        return [round4(ci.lo), round4(ci.hi)] as [number, number];
+      })(),
     },
     multiples: [...table.byCategory.entries()]
       .map(([category, v]) => ({ category, multiple: round4(v.multiple), samples: v.samples }))

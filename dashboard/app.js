@@ -28,6 +28,7 @@ function chips(tags) {
 }
 
 const SORTERS = {
+  rank: (a, b) => b.rank_value_usd - a.rank_value_usd || a.rank - b.rank,
   value: (a, b) => b.implied_value_usd - a.implied_value_usd || a.rank - b.rank,
   score: (a, b) => b.score.composite - a.score.composite || a.rank - b.rank,
   credibility: (a, b) => b.score.credibility - a.score.credibility || a.rank - b.rank,
@@ -68,9 +69,10 @@ function showDetail(r) {
       <dt>7-day change, as scored</dt><dd>${r.change_7d_adj === null ? 'not reported' : r.change_7d_adj.toFixed(1) + '%'} <span class="note">(the raw week after TVL-adjusted growth shrinkage toward the category median, α = ${r.growth_shrink_alpha})</span></dd>
       <dt>Record begins</dt><dd>${r.listed_at || '—'}${r.age_days === null ? '' : ` (${r.age_days} days)`}</dd>
       <dt>Token evidence</dt><dd><strong>${r.token_evidence}</strong> <span class="note">(${EVIDENCE_NOTES[r.token_evidence]})</span></dd>
-      <dt>Token evidence score</dt><dd>E = ${r.token_evidence_score.toFixed(1)} <span class="note">(the strength of the evidence a token exists in this record; 0 = no token evidence recorded — not a launch probability)</span></dd>
+      <dt>Launch propensity</dt><dd>${r.propensity_score.toFixed(2)} <span class="note">(how strongly this record resembles the protocols that already issued — a resemblance score from the propensity model, not a probability that a token will come)</span></dd>
       <dt>Chain footprint</dt><dd>${r.chain_footprint.toFixed(1)} of 100 <span class="note">(weighted footprint from chain-name coverage only — not a TVL concentration measure; never scored)</span></dd>
       <dt>Implied value</dt><dd><strong>${money(r.implied_value_usd)}</strong></dd>
+      <dt>Rank value</dt><dd><strong>${money(r.rank_value_usd)}</strong> <span class="note">(propensity × implied value — the key this board is ranked by)</span></dd>
     </dl>
     <h3>How the model got there</h3>
     <dl>
@@ -83,8 +85,10 @@ function showDetail(r) {
       <dt>Breadth</dt><dd>× ${r.breadth_multiplier}</dd>
       <dt>Credibility</dt><dd>× ${r.credibility_multiplier} <span class="note">(data credibility Sq = ${r.score.credibility} of 100)</span></dd>
       <dt>Implied value</dt><dd><strong>${money(r.implied_value_usd)}</strong></dd>
+      <dt>Launch propensity</dt><dd>× ${r.propensity_score.toFixed(4)}</dd>
+      <dt>Rank value</dt><dd><strong>${money(r.rank_value_usd)}</strong></dd>
     </dl>
-    <h3>Radar score — ${r.score.composite} of 100</h3>
+    <h3>Radar score — ${r.score.composite} of 100 (diagnostic portrait — not part of the ranking)</h3>
     <div class="bars">
       ${bar('Size', r.score.size)}
       ${bar('Growth quality', r.score.growth)}
@@ -92,7 +96,7 @@ function showDetail(r) {
       ${bar('Breadth', r.score.breadth)}
       ${bar('Credibility', r.score.credibility)}
     </div>
-    <p class="note">Weights: size 30 · growth 30 · maturity 15 · breadth 10 · credibility 15. The board ranks by implied value; the score is the reader’s diagnostic, and a dimension the snapshot describes thinly is shrunk toward neutral 50, never scored zero.</p>
+    <p class="note">Weights: size 30 · growth 30 · maturity 15 · breadth 10 · credibility 15. This score is a diagnostic portrait only: the board ranks by rank value (launch propensity × implied value), and a dimension the snapshot describes thinly is shrunk toward neutral 50, never scored zero.</p>
     <h3>Farm plan</h3>
     <p class="note">Plan cost: about $${r.farm_cost.capital_usd} of capital (${r.farm_cost.band} band) · complexity ${r.farm_cost.complexity} · gas and time are stated inside each step. No step names a URL: open the app from the protocol’s own official site, never from a link in a message.</p>
     <ol>${r.farm_steps.map((s) => `<li>${s}</li>`).join('')}</ol>`;
@@ -110,7 +114,7 @@ function currentRows() {
     (risk === '' || r.risk_level === risk) &&
     (tag === '' || r.tags.includes(tag)) &&
     (q === '' || r.name.toLowerCase().includes(q) || r.slug.includes(q) || r.chains.some((c) => c.toLowerCase().includes(q))));
-  return rows.sort(SORTERS[$('sort').value] || SORTERS.value);
+  return rows.sort(SORTERS[$('sort').value] || SORTERS.rank);
 }
 
 function render(keepSlug) {
@@ -126,7 +130,9 @@ function render(keepSlug) {
       <td class="num">${r.chain_footprint.toFixed(1)}</td>
       <td class="num">${money(r.tvl_usd)}</td>
       <td class="num">${pct(r.change_7d)}</td>
-      <td class="num"><strong>${money(r.implied_value_usd)}</strong></td>
+      <td class="num">${r.propensity_score.toFixed(2)}</td>
+      <td class="num">${money(r.implied_value_usd)}</td>
+      <td class="num"><strong>${money(r.rank_value_usd)}</strong></td>
     </tr>`).join('');
   document.querySelectorAll('tbody tr').forEach((tr) => {
     tr.addEventListener('click', () => showDetail(R.rows.find((r) => r.slug === tr.dataset.slug)));
@@ -159,9 +165,9 @@ function exportCSV() {
     const s = v === null || v === undefined ? '' : String(v);
     return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
   };
-  const header = ['rank', 'slug', 'name', 'category', 'risk', 'token_evidence', 'token_evidence_score', 'chain_footprint', 'tvl_usd', 'change_7d', 'change_7d_adj', 'implied_value_usd', 'radar_score', 'credibility', 'tags'];
+  const header = ['rank', 'slug', 'name', 'category', 'risk', 'token_evidence', 'chain_footprint', 'tvl_usd', 'change_7d', 'change_7d_adj', 'propensity_score', 'implied_value_usd', 'rank_value_usd', 'radar_score', 'credibility', 'tags'];
   const lines = rows.map((r) =>
-    [r.rank, r.slug, r.name, r.category || '', r.risk_level, r.token_evidence, r.token_evidence_score, r.chain_footprint, r.tvl_usd, r.change_7d ?? '', r.change_7d_adj ?? '', r.implied_value_usd, r.score.composite, r.score.credibility, r.tags.join(' ')].map(cell).join(','),
+    [r.rank, r.slug, r.name, r.category || '', r.risk_level, r.token_evidence, r.chain_footprint, r.tvl_usd, r.change_7d ?? '', r.change_7d_adj ?? '', r.propensity_score, r.implied_value_usd, r.rank_value_usd, r.score.composite, r.score.credibility, r.tags.join(' ')].map(cell).join(','),
   );
   download('token-radar-view.csv', 'text/csv', [header.join(','), ...lines].join('\n'));
 }
@@ -211,7 +217,10 @@ function init() {
   $('meta-line').textContent =
     `${R.board_size} pre-token protocols ranked (${R.watchlist_size} on the house watchlist, ${R.early_size} early finds below its floor) · data as of ${R.as_of} · ${R.source} · model ${R.model_version}`;
   $('cal-line').textContent =
-    `The observed mcap/TVL proxy is measured, not chosen: ${cal.sample_size} protocols in this snapshot already trade with a recorded market cap, and their median market cap is ${cal.global_multiple}× TVL across ${cal.categories_measured} categories. Each category's proxy is its own median, shrunk toward that global figure when its sample is thin — an observed relationship among issued protocols, not a prediction of an unissued one's market cap.`;
+    `The observed mcap/TVL proxy is measured, not chosen: ${cal.sample_size} protocols in this snapshot already trade with a recorded market cap, and their median market cap is ${cal.global_multiple}× TVL across ${cal.categories_measured} categories. Each category's proxy is its own median, shrunk toward that global figure in log space when its sample is thin — an observed relationship among issued protocols, not a prediction of an unissued one's market cap. One caveat the scale check exposed: among the largest issued protocols the observed ratio falls sharply, so at the very large end the constant proxy most likely overstates (the README's scale check has the decile table).` +
+    (R.propensity
+      ? ` The launch propensity cleared its pre-registered bar: stratified 5-fold CV AUC ${R.propensity.cv_auc} against a required ${R.propensity.threshold} (leave-one-category-out AUC ${R.propensity.loco_auc}), so the ranking key is propensity × implied value. It measures resemblance to protocols that already issued — not a probability that any one of these will.`
+      : '');
   $('cal-list').innerHTML = (R.multiples || [])
     .map((m) => `<span>${m.category} ×${m.multiple} <em>(n=${m.samples})</em></span>`)
     .join('');
@@ -223,7 +232,7 @@ function init() {
   const cut = R.cutoff || {};
   const cutNote =
     cut.best_excluded_usd !== null && cut.best_excluded_usd !== undefined
-      ? ` The board seats the ${R.watchlist_size} watchlist protocols plus the largest early protocols below the watchlist floor: its last row implies ${money(cut.board_last_usd)}, and the strongest early protocol left off the board implies ${money(cut.best_excluded_usd)} — a cutoff gap of ${money(Math.abs(cut.gap_usd))}${cut.gap_usd < 0 ? ' the other way' : ''}, so the board's edge is a scope line, not a statistical cliff.`
+      ? ` Eligibility, in one sentence: the board seats every watchlist protocol plus the highest rank values among the eligible early protocols below the watchlist floor, after pool hygiene — so its last row carries a rank value of ${money(cut.board_last_usd)} and the strongest eligible early protocol left off carries ${money(cut.best_excluded_usd)}, a cutoff gap of ${money(cut.gap_usd)} that cannot invert, because the seats were filled by the same key that ranks them.`
       : '';
   $('foot-line').textContent =
     `Ranked Top ${R.board_size} — snapshot universe: ${R.universe_size} protocols.${cutNote} Implied values are this entry’s own model output, stated so a reader can disagree with them. A protocol records no token in the snapshot’s data; that is DefiLlama’s record, not proof none exists.`;

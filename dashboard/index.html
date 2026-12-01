@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Token Launch Radar — pre-token protocols ranked by implied value</title>
+<title>Token Launch Radar — pre-token protocols, ranked</title>
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
@@ -11,18 +11,28 @@
   <h1>Token Launch Radar</h1>
   <p class="sub" id="meta-line">Loading the board…</p>
   <p class="model-note">
-    Every protocol below records no token yet. The board ranks each by an <strong>implied value</strong>:
-    what its token would be worth if it issued one at the proxy its category actually carries.
+    Every protocol below records no token yet. The board ranks each by a <strong>rank value</strong>:
+    a <strong>launch propensity</strong> — how strongly its record resembles the protocols in this snapshot that
+    already issued, from a five-parameter logistic model (log TVL, log record age, its category's issuance rate,
+    and the size × age interaction) that had to clear a pre-registered out-of-sample bar before it was allowed
+    into the ranking — times an <strong>implied value</strong>: what its token would be worth if it issued one at
+    the proxy its category actually carries.
     implied = TVL × observed mcap/TVL proxy × growth × maturity × breadth × standing × credibility — the proxy is
-    <strong>measured</strong> from this snapshot's own trading protocols, and it is an observed relationship among
+    <strong>measured</strong> from this snapshot's own trading protocols (shrunk toward the global median in log
+    space when a category's sample is thin), and it is an observed relationship among
     protocols that already issued, not a prediction of what an unissued protocol's market cap will be.
     Growth is the week's clipped log return after TVL-adjusted growth shrinkage toward its category median,
     so one wild week on a tiny TVL cannot dominate; maturity is a segmented utility with a discount for records
     that have gone quiet for years, and standing is the protocol's TVL percentile blended between its category and the field.
+    The pool is cleaned before it is ranked: a protocol whose brand already has a token in this snapshot is
+    removed, and each brand family keeps one seat — the full audit is in the repository's
+    <em>docs/pool-hygiene.md</em>. Token evidence is a pool filter, not a displayed score: a row is eligible
+    only while the snapshot records no token fields for it.
     The footprint column is a weighted footprint from chain-name coverage only — <strong>not a TVL concentration
     measure</strong> — and it never enters the score.
-    Every row carries its signal tags, its risk level, a five-dimension radar score and the model's full working in its detail view.
-    <strong>Estimated implied value — a heuristic, not a market valuation</strong>, and not a prediction that a token will come.
+    Every row carries its signal tags, its risk level, a five-dimension radar score — a diagnostic portrait that
+    does not enter the ranking — and the model's full working in its detail view.
+    <strong>Estimated values — heuristics, not market valuations</strong>, and not a prediction that a token will come.
   </p>
   <p class="sub" id="cal-line"></p>
   <details class="cal-panel">
@@ -38,7 +48,7 @@
     </select>
     <select id="tag" aria-label="Filter by signal tag"><option value="">All signals</option></select>
     <select id="sort" aria-label="Sort the board">
-      <option value="value">Sort: implied value</option><option value="score">Sort: radar score</option>
+      <option value="rank">Sort: board rank</option><option value="value">Sort: implied value</option><option value="score">Sort: radar score</option>
       <option value="credibility">Sort: data credibility</option><option value="tvl">Sort: TVL</option>
       <option value="growth">Sort: 7-day change</option><option value="age">Sort: record length</option>
       <option value="standing">Sort: category standing</option><option value="footprint">Sort: chain footprint</option>
@@ -58,7 +68,7 @@
   <section class="board-wrap">
     <table id="board">
       <thead>
-        <tr><th>#</th><th>Protocol</th><th>Category</th><th>Risk</th><th>Chains</th><th class="num">Footprint</th><th class="num">TVL</th><th class="num">7d</th><th class="num">Implied value</th></tr>
+        <tr><th>#</th><th>Protocol</th><th>Category</th><th>Risk</th><th>Chains</th><th class="num">Footprint</th><th class="num">TVL</th><th class="num">7d</th><th class="num">Propensity</th><th class="num">Implied value</th><th class="num">Rank value</th></tr>
       </thead>
       <tbody></tbody>
     </table>

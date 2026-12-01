@@ -1,4 +1,4 @@
-// The radar's valuation model, version 3: one sealed snapshot in, one ranked board out.
+// The radar's valuation model, version 4: one sealed snapshot in, one ranked board out.
 //
 // Every figure on the board is derived from the snapshot's own fields and nothing else:
 // no clock, no randomness, no network, so two runs over the same snapshot are byte-identical.
@@ -6,11 +6,18 @@
 //   implied = tvl_usd x category_multiple x growth_multiplier x maturity_multiplier
 //             x breadth_multiplier x standing_multiplier x credibility_multiplier
 //
+//   rank value = launch propensity x implied value, when the propensity model below
+//                clears its pre-registered bar (5-fold CV AUC >= 0.60, fixed in this
+//                file and in the README before any result was read); otherwise the
+//                rank value is the implied value alone, exactly as version 3 ranked,
+//                and the README discloses the measured AUC either way.
+//
 //   category_multiple   the observed mcap/TVL proxy, MEASURED from this snapshot, not
 //                       chosen: the median market-cap/TVL ratio of the protocols in the
 //                       same category whose token already trades with a recorded market
-//                       cap, shrunk toward the global median by sample size (k = 6) and
-//                       clamped to [0.02, 1.5]. A category with no trading sample uses
+//                       cap, shrunk toward the global median by sample size (k = 6) in
+//                       log space — a geometric blend, since ratios are right-skewed —
+//                       and clamped to [0.02, 1.5]. A category with no trading sample uses
 //                       the global median. In this snapshot 128 trading protocols carry
 //                       a positive market cap; the global median of their ratios is
 //                       ~0.21. It is an observed relationship among protocols that
@@ -70,8 +77,9 @@
 // breadth (capped extra chains x 10) and credibility Sq = 100 x (0.35 completeness +
 // 0.25 time consistency + 0.25 anomaly plausibility + 0.15 verification). A dimension
 // whose input is missing is shrunk toward neutral 50 by its data quality q — missing
-// data is reported as unknown, never scored as zero. The board ranks by implied value;
-// the score is the reader's diagnostic, and the dashboard can sort by it.
+// data is reported as unknown, never scored as zero. The board ranks by rank value
+// (propensity x implied, when the propensity model is active); the radar score is
+// the reader's diagnostic, and the dashboard can sort by it.
 //
 // Token evidence is tiered, and the words are kept honest: 'confirmed' means the house
 // watchlist's own rule and all three token fields agree the snapshot records no token;
@@ -137,6 +145,12 @@ export const MODEL = {
   crash_z: 3.5,
   footprint_top_k: 8,
   growth_outperformer_gap: 0.3,
+  propensity_shrink_k: 6,
+  propensity_l2: 1,
+  propensity_step_size: 0.5,
+  propensity_steps: 5000,
+  propensity_folds: 5,
+  propensity_auc_threshold: 0.6,
 } as const;
 
 /** The five-dimension radar score's weights: configurable, published, and summing to 1. */
@@ -149,9 +163,9 @@ export const SCORE_WEIGHTS = {
 } as const;
 
 /** This entry's model label, printed on the dashboard. */
-export const MODEL_VERSION = 'radar-xc-3';
+export const MODEL_VERSION = 'radar-xc-4';
 
-/** How many pre-token protocols below the watchlist floor join the board, largest TVL first. */
+/** How many pre-token protocols below the watchlist floor join the board, highest rank value first. */
 export const EARLY_ROWS = 160;
 
 /** How many already-trading protocols the dashboard's live strip carries. */
@@ -236,18 +250,55 @@ export function evidenceScore(p: SnapshotProtocol): number {
   return Math.round((0.6 * (p.mcap_usd !== null && p.mcap_usd > 0 ? 1 : 0) + 0.3 * (has(p.gecko_id) ? 1 : 0) + 0.1 * (has(p.symbol) ? 1 : 0)) * 100) / 100;
 }
 
+/** How the multiples are measured: the knobs the sensitivity audit turns, one at a time. */
+export interface MultipleOptions {
+  k?: number;
+  min?: number;
+  max?: number;
+  /** The per-category statistic: plain median, log-space median, or a 10% trimmed mean. */
+  statistic?: 'median' | 'log-median' | 'trimmed-mean';
+  /** How a category statistic is pulled toward the global one: geometric (log-space) or linear. */
+  shrink?: 'geometric' | 'linear';
+  /** A category whose samples are left out of the calibration entirely (leave-one-out audit). */
+  excludeCategory?: string;
+}
+
+function statisticOf(sorted: number[], kind: 'median' | 'log-median' | 'trimmed-mean'): number {
+  if (kind === 'log-median') {
+    const mid = Math.floor(sorted.length / 2);
+    if (sorted.length % 2 === 1) return sorted[mid]!;
+    return Math.exp((Math.log(sorted[mid - 1]!) + Math.log(sorted[mid]!)) / 2);
+  }
+  if (kind === 'trimmed-mean') {
+    const cut = Math.floor(sorted.length * 0.1);
+    const kept = sorted.slice(cut, sorted.length - cut);
+    if (kept.length === 0) return median(sorted);
+    return kept.reduce((a, b) => a + b, 0) / kept.length;
+  }
+  return median(sorted);
+}
+
 /**
  * Measure the observed mcap/TVL proxy, per category, from the protocols in this
  * snapshot whose token already trades: the median of market cap over TVL, shrunk
  * toward the global median by the sample's size so a category with one wild sample
- * (a 400x outlier sits in this snapshot) cannot set its own price. It is an observed
- * relationship among issued protocols, not a forecast of an unissued one's value.
+ * (a 400x outlier sits in this snapshot) cannot set its own price. The shrinkage is
+ * a geometric blend — the weighted mean in log space — because ratios are right-
+ * skewed: a linear blend lets the larger of the two medians dominate the pull. It is
+ * an observed relationship among issued protocols, not a forecast of an unissued
+ * one's value.
  */
-export function measureMultiples(snapshot: Snapshot): MultipleTable {
+export function measureMultiples(snapshot: Snapshot, opts: MultipleOptions = {}): MultipleTable {
+  const k = opts.k ?? MODEL.multiple_shrink_k;
+  const lo = opts.min ?? MODEL.multiple_min;
+  const hi = opts.max ?? MODEL.multiple_max;
+  const statistic = opts.statistic ?? 'median';
+  const shrink = opts.shrink ?? 'geometric';
   const ratiosByCategory = new Map<string, number[]>();
   const all: number[] = [];
   for (const p of snapshot.protocols) {
     if (p.mcap_usd === null || p.mcap_usd <= 0 || p.tvl_usd <= 0) continue;
+    if (opts.excludeCategory !== undefined && p.category === opts.excludeCategory) continue;
     const ratio = p.mcap_usd / p.tvl_usd;
     all.push(ratio);
     if (p.category !== null) {
@@ -257,19 +308,25 @@ export function measureMultiples(snapshot: Snapshot): MultipleTable {
     }
   }
   all.sort((a, b) => a - b);
-  const globalMedian = all.length > 0 ? median(all) : 0.17;
-  const clampMultiple = (n: number) => round4(Math.min(MODEL.multiple_max, Math.max(MODEL.multiple_min, n)));
+  const globalStat = all.length > 0 ? statisticOf(all, statistic) : 0.17;
+  const clampMultiple = (n: number) => round4(Math.min(hi, Math.max(lo, n)));
   const byCategory = new Map<string, CategoryMultiple>();
   for (const [category, ratios] of ratiosByCategory) {
+    if (opts.excludeCategory !== undefined && category === opts.excludeCategory) continue;
     ratios.sort((a, b) => a - b);
-    const shrunk = (ratios.length * median(ratios) + MODEL.multiple_shrink_k * globalMedian) / (ratios.length + MODEL.multiple_shrink_k);
-    byCategory.set(category, { multiple: clampMultiple(shrunk), samples: ratios.length });
+    const local = statisticOf(ratios, statistic);
+    const n = ratios.length;
+    const shrunk =
+      shrink === 'geometric'
+        ? Math.exp((n * Math.log(local) + k * Math.log(globalStat)) / (n + k))
+        : (n * local + k * globalStat) / (n + k);
+    byCategory.set(category, { multiple: clampMultiple(shrunk), samples: n });
   }
   return {
     byCategory,
-    global: { multiple: clampMultiple(globalMedian), samples: all.length },
+    global: { multiple: clampMultiple(globalStat), samples: all.length },
     calibration: {
-      global_multiple: clampMultiple(globalMedian),
+      global_multiple: clampMultiple(globalStat),
       sample_size: all.length,
       categories_measured: byCategory.size,
     },
@@ -283,6 +340,194 @@ function multipleFor(p: SnapshotProtocol, table: MultipleTable): CategoryMultipl
     if (measured !== undefined) return measured;
   }
   return table.global;
+}
+
+// ---------------------------------------------------------------------------
+// The launch-propensity model: does this snapshot's record let a protocol that
+// already issued be told apart from one that has not? A five-parameter logistic
+// regression (intercept, log TVL, log record age, the category's shrunk issuance
+// rate, and the size x age interaction), trained by fixed-iteration full-batch
+// gradient descent — no randomness anywhere, so two runs train identical weights.
+//
+// The label is mcap > 0: 128 positives against 630 unlabelled rows. That is a
+// positive-unlabelled problem, and the model is read with that limit stated
+// wherever its output is shown: it measures how much a row RESEMBLES the
+// protocols that already issued, which is not the same as whether it will issue,
+// and the issued sample's TVL itself carries token-incentive inflation.
+//
+// The decision rule was fixed before the model was run (here and in the README):
+// the propensity enters the ranking — rank value = propensity x implied value —
+// only if the stratified 5-fold cross-validated AUC reaches 0.60. Below that,
+// the board ranks by implied value alone and the README discloses the measured
+// AUC as a negative result. Category issuance rates and feature standardisation
+// are recomputed inside every training fold, so no held-out label leaks into a
+// fold's features; the age imputation median uses record dates only, never labels.
+// ---------------------------------------------------------------------------
+
+/** Whether a protocol's record says it already issued: a positive market cap is recorded. */
+export function hasIssued(p: SnapshotProtocol): boolean {
+  return p.mcap_usd !== null && p.mcap_usd > 0;
+}
+
+/** The shrunk issuance rate of one category within a row set: positives pulled toward the set's global rate, k = 6. */
+function issuanceRate(rows: SnapshotProtocol[], category: string | null, globalRate: number): number {
+  if (category === null) return globalRate;
+  let n = 0;
+  let pos = 0;
+  for (const p of rows) {
+    if (p.category !== category) continue;
+    n++;
+    if (hasIssued(p)) pos++;
+  }
+  if (n === 0) return globalRate;
+  return (pos + MODEL.propensity_shrink_k * globalRate) / (n + MODEL.propensity_shrink_k);
+}
+
+/** A trained propensity model: everything needed to score one more protocol from the same universe. */
+export interface TrainedPropensity {
+  weights: number[];
+  mean: number[];
+  std: number[];
+  rateRows: SnapshotProtocol[];
+  globalRate: number;
+  medianAgeDays: number;
+}
+
+function rawPropensityFeatures(p: SnapshotProtocol, medianAgeDays: number, rate: number, asOf: string): number[] {
+  const age = ageDays(asOf, p.listed_at) ?? medianAgeDays;
+  return [Math.log(Math.max(1, p.tvl_usd)), Math.log(1 + age / 365.25), rate];
+}
+
+function trainPropensityOn(rows: SnapshotProtocol[], asOf: string, medianAgeDays: number): TrainedPropensity {
+  const positives = rows.filter(hasIssued).length;
+  const globalRate = rows.length > 0 ? positives / rows.length : 0;
+  const raws = rows.map((p) => rawPropensityFeatures(p, medianAgeDays, issuanceRate(rows, p.category, globalRate), asOf));
+  const mean = [0, 1, 2].map((j) => raws.reduce((a, r) => a + r[j]!, 0) / Math.max(1, raws.length));
+  const std = [0, 1, 2].map((j) => {
+    const v = raws.reduce((a, r) => a + (r[j]! - mean[j]!) ** 2, 0) / Math.max(1, raws.length);
+    const s = Math.sqrt(v);
+    return s > 0 ? s : 1;
+  });
+  const design = raws.map((r) => {
+    const z = [0, 1, 2].map((j) => (r[j]! - mean[j]!) / std[j]!);
+    return [1, z[0]!, z[1]!, z[2]!, z[0]! * z[1]!];
+  });
+  const y = rows.map((p) => (hasIssued(p) ? 1 : 0));
+  const w = [0, 0, 0, 0, 0];
+  const n = Math.max(1, rows.length);
+  for (let step = 0; step < MODEL.propensity_steps; step++) {
+    const grad = [0, 0, 0, 0, 0];
+    for (let i = 0; i < rows.length; i++) {
+      const x = design[i]!;
+      let logit = 0;
+      for (let j = 0; j < 5; j++) logit += w[j]! * x[j]!;
+      const pred = 1 / (1 + Math.exp(-logit));
+      const err = pred - y[i]!;
+      for (let j = 0; j < 5; j++) grad[j]! += (err * x[j]!) / n;
+    }
+    for (let j = 1; j < 5; j++) grad[j]! += (MODEL.propensity_l2 / n) * w[j]!;
+    for (let j = 0; j < 5; j++) w[j]! -= MODEL.propensity_step_size * grad[j]!;
+  }
+  return { weights: w, mean, std, rateRows: rows, globalRate, medianAgeDays };
+}
+
+/** One protocol's propensity under a trained model: a probability-shaped resemblance score in (0, 1). */
+export function propensityScore(model: TrainedPropensity, p: SnapshotProtocol, asOf: string): number {
+  const rate = issuanceRate(model.rateRows, p.category, model.globalRate);
+  const raw = rawPropensityFeatures(p, model.medianAgeDays, rate, asOf);
+  const z = [0, 1, 2].map((j) => (raw[j]! - model.mean[j]!) / model.std[j]!);
+  const x = [1, z[0]!, z[1]!, z[2]!, z[0]! * z[1]!];
+  let logit = 0;
+  for (let j = 0; j < 5; j++) logit += model.weights[j]! * x[j]!;
+  return 1 / (1 + Math.exp(-logit));
+}
+
+/** The rank AUC of scored rows against a 0/1 label, average ranks for ties; 0.5 when a class is absent. */
+export function aucOf(scored: { score: number; y: number }[]): number {
+  const pos = scored.filter((s) => s.y === 1).length;
+  const neg = scored.length - pos;
+  if (pos === 0 || neg === 0) return 0.5;
+  const sorted = [...scored].sort((a, b) => a.score - b.score || 0);
+  const ranks = new Map<number, number>();
+  let i = 0;
+  while (i < sorted.length) {
+    let j = i;
+    while (j + 1 < sorted.length && sorted[j + 1]!.score === sorted[i]!.score) j++;
+    const avg = (i + j) / 2 + 1;
+    for (let t = i; t <= j; t++) ranks.set(t, avg);
+    i = j + 1;
+  }
+  let rankSum = 0;
+  sorted.forEach((s, t) => {
+    if (s.y === 1) rankSum += ranks.get(t)!;
+  });
+  return (rankSum - (pos * (pos + 1)) / 2) / (pos * neg);
+}
+
+/** The propensity model's full result on one snapshot: production scores plus both validations. */
+export interface PropensityResult {
+  /** Whether the propensity enters the ranking under the threshold in force. */
+  active: boolean;
+  cvAuc: number;
+  locoAuc: number;
+  /** How many categories the leave-one-category-out pooling covers. */
+  locoCategories: number;
+  positives: number;
+  weights: number[];
+  score: Map<string, number>;
+}
+
+/**
+ * Train and validate the propensity model on a snapshot. Cross-validation folds are
+ * assigned deterministically — positives and negatives each sorted by slug and dealt
+ * round-robin into five folds — so the reported AUCs are reproducible byte for byte.
+ */
+export function propensityModel(snapshot: Snapshot, threshold: number = MODEL.propensity_auc_threshold): PropensityResult {
+  const rows = snapshot.protocols;
+  const ages = rows.map((p) => ageDays(snapshot.as_of, p.listed_at)).filter((a): a is number => a !== null).sort((a, b) => a - b);
+  const medianAgeDays = ages.length > 0 ? median(ages) : 0;
+  const production = trainPropensityOn(rows, snapshot.as_of, medianAgeDays);
+  const score = new Map<string, number>();
+  for (const p of rows) score.set(p.slug, propensityScore(production, p, snapshot.as_of));
+
+  const bySlug = (a: SnapshotProtocol, b: SnapshotProtocol) => (a.slug < b.slug ? -1 : 1);
+  const positives = rows.filter(hasIssued).sort(bySlug);
+  const negatives = rows.filter((p) => !hasIssued(p)).sort(bySlug);
+  const foldOf = new Map<string, number>();
+  positives.forEach((p, i) => foldOf.set(p.slug, i % MODEL.propensity_folds));
+  negatives.forEach((p, i) => foldOf.set(p.slug, i % MODEL.propensity_folds));
+  const cvScored: { score: number; y: number }[] = [];
+  for (let f = 0; f < MODEL.propensity_folds; f++) {
+    const train = rows.filter((p) => foldOf.get(p.slug) !== f);
+    const model = trainPropensityOn(train, snapshot.as_of, medianAgeDays);
+    for (const p of rows) {
+      if (foldOf.get(p.slug) !== f) continue;
+      cvScored.push({ score: propensityScore(model, p, snapshot.as_of), y: hasIssued(p) ? 1 : 0 });
+    }
+  }
+  const cvAuc = aucOf(cvScored);
+
+  const categories = [...new Set(rows.map((p) => p.category).filter((c): c is string => c !== null))].sort();
+  const locoScored: { score: number; y: number }[] = [];
+  let locoCategories = 0;
+  for (const c of categories) {
+    const held = rows.filter((p) => p.category === c);
+    if (!held.some(hasIssued) || held.every(hasIssued)) continue;
+    locoCategories++;
+    const model = trainPropensityOn(rows.filter((p) => p.category !== c), snapshot.as_of, medianAgeDays);
+    for (const p of held) locoScored.push({ score: propensityScore(model, p, snapshot.as_of), y: hasIssued(p) ? 1 : 0 });
+  }
+  const locoAuc = aucOf(locoScored);
+
+  return {
+    active: cvAuc >= threshold,
+    cvAuc,
+    locoAuc,
+    locoCategories,
+    positives: positives.length,
+    weights: production.weights,
+    score,
+  };
 }
 
 /** Where a standing percentile came from: its category, the whole field, or the blend. */
@@ -368,7 +613,7 @@ export interface GrowthInfo {
  * no positive TVL, keeps the floor alpha of 0.5 in its credibility story and is never
  * scored as if it were the smallest thing on the board.
  */
-export function growthContext(universe: SnapshotProtocol[]): Map<string, GrowthInfo> {
+export function growthContext(universe: SnapshotProtocol[], alphaFloor: number = MODEL.growth_shrink_alpha_floor): Map<string, GrowthInfo> {
   const xs = new Map<string, number>();
   for (const p of universe) {
     const x = clippedLogReturn(p.change_7d);
@@ -419,7 +664,7 @@ export function growthContext(universe: SnapshotProtocol[]): Map<string, GrowthI
     const { m, d } = resolveStats(p.category);
     const p75 = p75For(p.category);
     const q = p.tvl_usd > 0 && p75 > 0 ? Math.min(1, Math.max(0, Math.log(1 + p.tvl_usd) / Math.log(1 + p75))) : 0;
-    const alpha = MODEL.growth_shrink_alpha_floor + (1 - MODEL.growth_shrink_alpha_floor) * q;
+    const alpha = alphaFloor + (1 - alphaFloor) * q;
     alphaOf.set(p.slug, alpha);
     xStarOf.set(p.slug, m + alpha * (x - m));
     zOf.set(p.slug, (x - m) / (1.4826 * d + 1e-9));
@@ -455,7 +700,7 @@ export function growthContext(universe: SnapshotProtocol[]): Map<string, GrowthI
     out.set(p.slug, {
       x,
       xStar,
-      alpha: alphaOf.get(p.slug) ?? MODEL.growth_shrink_alpha_floor,
+      alpha: alphaOf.get(p.slug) ?? alphaFloor,
       z: zOf.get(p.slug) ?? null,
       growthPct,
       outperformer,
@@ -575,6 +820,10 @@ export interface BoardRow {
   token_evidence: 'confirmed' | 'likely' | 'unverified';
   age_days: number | null;
   implied_value_usd: number;
+  /** The launch-propensity score (0-1): how strongly this record resembles the protocols that already issued. */
+  propensity_score: number;
+  /** The published ranking key: propensity x implied value when the propensity model is active, else the implied value. */
+  rank_value_usd: number;
   tags: string[];
   risk_level: 'high' | 'medium' | 'low';
   score: DimensionScores;
@@ -613,6 +862,8 @@ export interface RadarRow {
   listed_at: string | null;
   age_days: number | null;
   implied_value_usd: number;
+  propensity_score: number;
+  rank_value_usd: number;
   token_evidence: 'confirmed' | 'likely' | 'unverified';
   tags: string[];
   risk_level: 'high' | 'medium' | 'low';
@@ -649,11 +900,19 @@ export interface CategoryProxy {
   samples: number;
 }
 
-/** How close the board's edge is: its last row against the strongest early-pool protocol left off it. */
+/** How close the board's edge is, in rank values: its last row against the strongest eligible early-pool protocol left off it. */
 export interface Cutoff {
   board_last_usd: number;
   best_excluded_usd: number | null;
   gap_usd: number | null;
+}
+
+/** The propensity model's verdict, printed on the dashboard so the ranking key is never a secret. */
+export interface PropensitySummary {
+  active: boolean;
+  cv_auc: number;
+  loco_auc: number;
+  threshold: number;
 }
 
 /** Everything the dashboard renders. */
@@ -663,6 +922,9 @@ export interface RadarData {
   floor_usd: number;
   model_version: string;
   calibration: Calibration;
+  /** The published ranking key: propensity x implied value, or the implied value alone. */
+  rank_key: 'propensity_x_implied' | 'implied';
+  propensity: PropensitySummary;
   multiples: CategoryProxy[];
   universe_size: number;
   cutoff: Cutoff;
@@ -710,6 +972,142 @@ export function isRankable(p: SnapshotProtocol): boolean {
   return isPreToken(p) && p.category !== 'CEX' && !VERSIONED_NAME.test(p.name);
 }
 
+/** The structural half of rankability, applied to every board candidate, watchlist included. */
+export function isStructurallyExcluded(p: SnapshotProtocol): boolean {
+  return p.category === 'CEX' || VERSIONED_NAME.test(p.name);
+}
+
+// ---------------------------------------------------------------------------
+// Pool hygiene: three written rules, applied to every board candidate before
+// seats are filled, with every removal listed in docs/pool-hygiene.md.
+//
+//   structural    a candidate the structural rule excludes (an exchange, or a
+//                 versioned pool of another protocol) never takes a seat — the
+//                 same test the early pool already used, now applied to the
+//                 watchlist seats as well so the rule has no side door.
+//   family-issued a candidate whose brand family already has a token in this
+//                 snapshot (a sibling entry records a positive market cap) is
+//                 not a pre-token protocol in any useful sense: the brand has
+//                 issued, whatever this sub-entry's own fields say.
+//   family-seat   one seat per brand family: when two candidates share a brand
+//                 head, only the higher rank value keeps the seat.
+//
+// A brand family is read off the slug alone: the first token of the slug after
+// version tokens (v2, 3, 1.5, ...) are dropped. A short list of generic English
+// heads that are words, not brands ('project' — Project 0 and Project X are
+// different houses — and 'the'), forms no family. The rule is crude by design — it has no
+// fitted parameters — and the generated hygiene document lists every family it
+// found, so a reader can audit each merge by eye.
+// ---------------------------------------------------------------------------
+
+const GENERIC_HEADS = new Set(['project', 'the']);
+const VERSION_TOKEN = /^v?\d+(\.\d+)?$/;
+
+/** A slug's brand head: its first token once version tokens are dropped; null when the head is a generic word. */
+export function brandHead(slug: string): string | null {
+  const tokens = slug
+    .toLowerCase()
+    .split('-')
+    .filter((t) => t !== '' && !VERSION_TOKEN.test(t));
+  if (tokens.length === 0) return null;
+  const head = tokens[0]!;
+  return GENERIC_HEADS.has(head) ? null : head;
+}
+
+/** Every brand family in the snapshot with two or more members, keyed by brand head. */
+export function brandFamilies(snapshot: Snapshot): Map<string, SnapshotProtocol[]> {
+  const out = new Map<string, SnapshotProtocol[]>();
+  for (const p of snapshot.protocols) {
+    const head = brandHead(p.slug);
+    if (head === null) continue;
+    const list = out.get(head) ?? [];
+    list.push(p);
+    out.set(head, list);
+  }
+  for (const [head, list] of out) if (list.length < 2) out.delete(head);
+  return out;
+}
+
+/** One hygiene removal: who lost the seat, under which rule, and the family behind it. */
+export interface HygieneRemoval {
+  slug: string;
+  name: string;
+  rule: 'structural' | 'family-issued' | 'family-seat';
+  family: string | null;
+  detail: string;
+}
+
+/**
+ * Apply the hygiene rules to scored candidates (each carrying its rank value) and
+ * split them into the eligible and the removed, every removal explained. The rules
+ * run in the order above: structural first, then family-issued, then one seat per
+ * family among what survives.
+ */
+export function applyHygiene<T extends { p: SnapshotProtocol; rankValue: number }>(
+  snapshot: Snapshot,
+  candidates: T[],
+): { kept: T[]; removed: HygieneRemoval[] } {
+  const removed: HygieneRemoval[] = [];
+  const families = brandFamilies(snapshot);
+  const issuedHeads = new Set<string>();
+  for (const [head, members] of families) {
+    if (members.some(hasIssued)) issuedHeads.add(head);
+  }
+  const afterStructural: T[] = [];
+  for (const c of candidates) {
+    if (isStructurallyExcluded(c.p)) {
+      removed.push({
+        slug: c.p.slug,
+        name: c.p.name,
+        rule: 'structural',
+        family: brandHead(c.p.slug),
+        detail: c.p.category === 'CEX' ? 'category is CEX' : 'name carries a version suffix',
+      });
+    } else afterStructural.push(c);
+  }
+  const afterIssued: T[] = [];
+  for (const c of afterStructural) {
+    const head = brandHead(c.p.slug);
+    if (head !== null && issuedHeads.has(head)) {
+      const sibling = families.get(head)!.find(hasIssued)!;
+      removed.push({
+        slug: c.p.slug,
+        name: c.p.name,
+        rule: 'family-issued',
+        family: head,
+        detail: `sibling ${sibling.slug} already records a market cap`,
+      });
+    } else afterIssued.push(c);
+  }
+  const byHead = new Map<string, T[]>();
+  const kept: T[] = [];
+  for (const c of afterIssued) {
+    const head = brandHead(c.p.slug);
+    if (head === null) {
+      kept.push(c);
+      continue;
+    }
+    const list = byHead.get(head) ?? [];
+    list.push(c);
+    byHead.set(head, list);
+  }
+  for (const [head, list] of byHead) {
+    const sorted = [...list].sort((a, b) => b.rankValue - a.rankValue || (a.p.slug < b.p.slug ? -1 : 1));
+    kept.push(sorted[0]!);
+    for (const c of sorted.slice(1)) {
+      removed.push({
+        slug: c.p.slug,
+        name: c.p.name,
+        rule: 'family-seat',
+        family: head,
+        detail: `seat kept by ${sorted[0]!.p.slug} (rank value ${sorted[0]!.rankValue} over ${c.rankValue})`,
+      });
+    }
+  }
+  removed.sort((a, b) => (a.slug < b.slug ? -1 : 1));
+  return { kept, removed };
+}
+
 /** The segmented maturity utility: cold start, climb, golden window, then the zombie decay. */
 export function maturityFor(age: number | null): number {
   if (age === null) return MODEL.unknown_age_multiplier;
@@ -740,17 +1138,21 @@ export function tagsFor(
   standing: { pct: number; scope: StandingScope },
   growth: { z: number | null; outperformer: boolean },
   chain: { countZ: number },
+  thresholds: { spikeZ?: number; outperformerZ?: number; crashZ?: number } = {},
 ): string[] {
+  const spikeZ = thresholds.spikeZ ?? MODEL.spike_z;
+  const outperformerZ = thresholds.outperformerZ ?? MODEL.outperformer_z;
+  const crashZ = thresholds.crashZ ?? MODEL.crash_z;
   const tags: string[] = [];
   const change = p.change_7d;
   const z = growth.z;
   if (change !== null && change >= 50) {
-    tags.push(z !== null && z >= MODEL.spike_z ? 'category-spike' : 'absolute-surge');
-  } else if (change !== null && z !== null && z >= MODEL.outperformer_z) {
+    tags.push(z !== null && z >= spikeZ ? 'category-spike' : 'absolute-surge');
+  } else if (change !== null && z !== null && z >= outperformerZ) {
     tags.push('relative-outperformer');
   }
   if (change !== null && change <= -30) {
-    tags.push(z !== null && z <= -MODEL.crash_z ? 'category-crash' : 'sharp-drop');
+    tags.push(z !== null && z <= -crashZ ? 'category-crash' : 'sharp-drop');
   }
   if (change !== null && change >= 2 && change <= 25) tags.push('steady-growth');
   if (growth.outperformer) tags.push('growth-outperformer');
@@ -956,25 +1358,48 @@ export function farmSteps(p: SnapshotProtocol, scored: { age: number | null; tag
   ];
 }
 
-/** The ranked board and the multiple table it was scored with, in one pass. */
-function buildBoardScored(snapshot: Snapshot): { board: BoardRow[]; table: MultipleTable; cutoff: Cutoff } {
-  const table = measureMultiples(snapshot);
+/** The ranked board and everything it was scored with, in one pass. */
+export interface BuildOptions {
+  multiples?: MultipleOptions;
+  /** The CV-AUC bar the propensity must clear to enter the ranking; the audit turns it. */
+  propensityThreshold?: number;
+}
+
+interface ScoredBoard {
+  board: BoardRow[];
+  table: MultipleTable;
+  cutoff: Cutoff;
+  propensity: PropensityResult;
+  hygiene: HygieneRemoval[];
+}
+
+function buildBoardScored(snapshot: Snapshot, opts: BuildOptions = {}): ScoredBoard {
+  const table = measureMultiples(snapshot, opts.multiples);
+  const propensity = propensityModel(snapshot, opts.propensityThreshold);
   const universe = snapshot.protocols.filter(isRankable);
   const standings = categoryPercentiles(universe);
   const growthCtx = growthContext(universe);
   const chainCtx = chainContext(snapshot);
   const watchSet = new Set(snapshot.watchlist);
   const bySlug = new Map(snapshot.protocols.map((p) => [p.slug, p]));
-  const chosen = new Map<string, SnapshotProtocol>();
+
+  // The candidate pool, stated in full — this is the board's eligibility rule, and
+  // the README prints it in one sentence: every watchlist protocol, plus every
+  // rankable protocol below the watchlist floor. Version 3 admitted the early pool
+  // by raw TVL and ranked it by implied value, two different keys, which is exactly
+  // how its cutoff came out inverted; version 4 scores every candidate and fills
+  // the early seats by the same rank value that orders the board.
+  const candidates: SnapshotProtocol[] = [];
+  const isEarly = new Set<string>();
   for (const slug of snapshot.watchlist) {
     const p = bySlug.get(slug);
-    if (p !== undefined) chosen.set(slug, p);
+    if (p !== undefined) candidates.push(p);
   }
-  const early = snapshot.protocols
-    .filter((p) => !chosen.has(p.slug) && isRankable(p) && p.tvl_usd < snapshot.floor_usd)
-    .sort((a, b) => b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : 1))
-    .slice(0, EARLY_ROWS);
-  for (const p of early) chosen.set(p.slug, p);
+  for (const p of snapshot.protocols) {
+    if (watchSet.has(p.slug) || !isRankable(p) || p.tvl_usd >= snapshot.floor_usd) continue;
+    candidates.push(p);
+    isEarly.add(p.slug);
+  }
 
   const ctxFor = (p: SnapshotProtocol): ScoreContext => {
     const standing = standings.get(p.slug) ?? { pct: 0.5, scope: 'global' as const };
@@ -991,14 +1416,24 @@ function buildBoardScored(snapshot: Snapshot): { board: BoardRow[]; table: Multi
     return { standing, growthPct: growth.growthPct, onWatchlist: watchSet.has(p.slug), growth, chain };
   };
 
-  const scored = [...chosen.values()].map((p) => {
+  const byRankValue = (a: { rankValue: number; p: SnapshotProtocol }, b: { rankValue: number; p: SnapshotProtocol }) =>
+    b.rankValue - a.rankValue || (a.p.slug < b.p.slug ? -1 : 1);
+  const scoredAll = candidates.map((p) => {
     const ctx = ctxFor(p);
-    return { p, standing: ctx.standing, growth: ctx.growth, chain: ctx.chain, v: scoreProtocol(p, snapshot.as_of, table, ctx) };
+    const v = scoreProtocol(p, snapshot.as_of, table, ctx);
+    const prop = propensity.score.get(p.slug) ?? 0;
+    const rankValue = propensity.active ? Math.max(1, Math.round(prop * v.implied)) : v.implied;
+    return { p, standing: ctx.standing, growth: ctx.growth, chain: ctx.chain, v, prop, rankValue };
   });
-  scored.sort((a, b) => b.v.implied - a.v.implied || (a.p.slug < b.p.slug ? -1 : 1));
+  const { kept, removed } = applyHygiene(snapshot, scoredAll);
+  const keptWatch = kept.filter((c) => !isEarly.has(c.p.slug));
+  const keptEarly = kept.filter((c) => isEarly.has(c.p.slug)).sort(byRankValue);
+  const seatedEarly = keptEarly.slice(0, EARLY_ROWS);
+  const seated = [...keptWatch, ...seatedEarly].sort(byRankValue);
+
   const adjPct = (xStar: number | null): number | null =>
     xStar === null ? null : Math.round((Math.pow(2, xStar) - 1) * 10000) / 100;
-  const board = scored.map((s, i) => ({
+  const board = seated.map((s, i) => ({
     rank: i + 1,
     slug: s.p.slug,
     name: s.p.name,
@@ -1019,6 +1454,8 @@ function buildBoardScored(snapshot: Snapshot): { board: BoardRow[]; table: Multi
     token_evidence: s.v.evidence,
     age_days: s.v.age,
     implied_value_usd: s.v.implied,
+    propensity_score: round4(s.prop),
+    rank_value_usd: s.rankValue,
     tags: s.v.tags,
     risk_level: s.v.risk,
     score: s.v.score,
@@ -1039,29 +1476,30 @@ function buildBoardScored(snapshot: Snapshot): { board: BoardRow[]; table: Multi
     },
     farm_steps: farmSteps(s.p, s.v),
   }));
-  // The board's edge, stated honestly: its last row against the strongest protocol
-  // that competed for the same seats and missed — the early pool below the floor.
-  // (Rankable protocols above the floor that are not on the watchlist are outside
-  // this board's stated scope — watchlist plus early finds — so they are not the
-  // board's rank 201 and are never compared here.)
-  let bestExcluded: number | null = null;
-  for (const p of universe) {
-    if (chosen.has(p.slug) || p.tvl_usd >= snapshot.floor_usd) continue;
-    const v = scoreProtocol(p, snapshot.as_of, table, ctxFor(p));
-    if (bestExcluded === null || v.implied > bestExcluded) bestExcluded = v.implied;
-  }
-  const last = board.length > 0 ? board[board.length - 1]!.implied_value_usd : 0;
+  // The board's edge, in rank values: its last row against the strongest eligible
+  // early-pool protocol that competed for the same seats and missed. Eligibility
+  // is the rule above and the seats are filled by this same key, so the gap cannot
+  // invert the way version 3's did; hygiene removals are disqualifications, listed
+  // in docs/pool-hygiene.md, and never enter this comparison.
+  const excludedEarly = keptEarly.slice(seatedEarly.length);
+  const bestExcluded = excludedEarly.length > 0 ? Math.max(...excludedEarly.map((c) => c.rankValue)) : null;
+  const last = board.length > 0 ? board[board.length - 1]!.rank_value_usd : 0;
   const cutoff: Cutoff = {
     board_last_usd: last,
     best_excluded_usd: bestExcluded,
     gap_usd: bestExcluded === null ? null : last - bestExcluded,
   };
-  return { board, table, cutoff };
+  return { board, table, cutoff, propensity, hygiene: removed };
 }
 
-/** The ranked board: every watchlist protocol, then the early rows below the floor, best value first. */
-export function buildBoard(snapshot: Snapshot): BoardRow[] {
-  return buildBoardScored(snapshot).board;
+/** The ranked board: every watchlist protocol, then the early rows below the floor, best rank value first. */
+export function buildBoard(snapshot: Snapshot, opts: BuildOptions = {}): BoardRow[] {
+  return buildBoardScored(snapshot, opts).board;
+}
+
+/** The full scored build — board, cutoff, propensity verdict and hygiene removals — for the audit tooling. */
+export function auditBuild(snapshot: Snapshot, opts: BuildOptions = {}): ScoredBoard {
+  return buildBoardScored(snapshot, opts);
 }
 
 /** The already-trading protocols, largest market cap first, for the dashboard's live strip. */
@@ -1082,8 +1520,8 @@ export function liveRows(snapshot: Snapshot): LiveRow[] {
 }
 
 /** The board plus everything the dashboard renders, in one pass. */
-export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: RadarData } {
-  const { board, table, cutoff } = buildBoardScored(snapshot);
+export function buildRadar(snapshot: Snapshot, opts: BuildOptions = {}): { board: BoardRow[]; radar: RadarData } {
+  const { board, table, cutoff, propensity } = buildBoardScored(snapshot, opts);
   const watch = new Set(snapshot.watchlist);
   const radar: RadarData = {
     as_of: snapshot.as_of,
@@ -1091,6 +1529,13 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     floor_usd: snapshot.floor_usd,
     model_version: MODEL_VERSION,
     calibration: table.calibration,
+    rank_key: propensity.active ? 'propensity_x_implied' : 'implied',
+    propensity: {
+      active: propensity.active,
+      cv_auc: round4(propensity.cvAuc),
+      loco_auc: round4(propensity.locoAuc),
+      threshold: opts.propensityThreshold ?? MODEL.propensity_auc_threshold,
+    },
     multiples: [...table.byCategory.entries()]
       .map(([category, v]) => ({ category, multiple: round4(v.multiple), samples: v.samples }))
       .sort((a, b) => (a.category < b.category ? -1 : 1)),
@@ -1117,6 +1562,8 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       listed_at: r.listed_at,
       age_days: r.age_days,
       implied_value_usd: r.implied_value_usd,
+      propensity_score: r.propensity_score,
+      rank_value_usd: r.rank_value_usd,
       token_evidence: r.token_evidence,
       tags: r.tags,
       risk_level: r.risk_level,
@@ -1149,13 +1596,15 @@ export function boardIssue(board: BoardRow[], snapshot: Snapshot): string | null
   const ranks = board.map((r) => r.rank).sort((a, b) => a - b);
   for (let i = 0; i < ranks.length; i++) if (ranks[i] !== i + 1) return `rank ${i + 1} reads ${ranks[i]}`;
   for (let i = 1; i < board.length; i++) {
-    if (board[i]!.implied_value_usd > board[i - 1]!.implied_value_usd) return `row ${i + 1} outranks row ${i} on implied value`;
+    if (board[i]!.rank_value_usd > board[i - 1]!.rank_value_usd) return `row ${i + 1} outranks row ${i} on the rank value`;
   }
-  if (board.length >= 2 && board[0]!.implied_value_usd === board[board.length - 1]!.implied_value_usd) {
-    return 'every row carries the same implied value: the board ranks nothing';
+  if (board.length >= 2 && board[0]!.rank_value_usd === board[board.length - 1]!.rank_value_usd) {
+    return 'every row carries the same rank value: the board ranks nothing';
   }
   for (const r of board) {
     if (!Number.isSafeInteger(r.implied_value_usd) || r.implied_value_usd <= 0) return `${r.slug} has implied value ${r.implied_value_usd}`;
+    if (!Number.isSafeInteger(r.rank_value_usd) || r.rank_value_usd <= 0) return `${r.slug} has rank value ${r.rank_value_usd}`;
+    if (r.token_evidence_score >= 0.6) return `${r.slug} records a market cap: it is not a pre-token row`;
     if (r.farm_steps.length < 3 || r.farm_steps.length > 12) return `${r.slug} has ${r.farm_steps.length} farm steps`;
     for (const s of r.farm_steps) if (s.length < 20 || s.length > 600) return `${r.slug} has a farm step of ${s.length} characters`;
   }

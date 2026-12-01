@@ -20,3 +20,11 @@ Of the 128 protocols that record a market cap, 74 could ever be ranked by this p
 ## What this test cannot say
 
 The disguised protocols are protocols that *did* issue; the test validates resemblance to the already-issued, not future issuance. It remains a positive-unlabelled problem: some genuinely unissued candidates ranked above a disguised issuer will issue after the snapshot and are counted here as obstacles. No accuracy promise is made from these numbers, for any key.
+
+---
+
+## Addendum — the same test, with its baselines showing (round-3 review)
+
+*Added after generation, in response to a third review round; the generated document above is unchanged, and its registered verdict stands as printed. The full re-measurement is in [`docs/appendix-r3.md`](appendix-r3.md).*
+
+The table above is lenient in a way it did not state: each repeat ranks the disguised among only 223–224 post-hygiene candidates, so a **random ordering already scores recall@200 = 0.893** (200 / 223.9) and recall@50 = 0.223. Against that baseline: the production key's 0.958 is a real but modest margin, and pure TVL's 0.839 is **below random** — inside this pre-filtered pool, size alone points the wrong way (its disguised-vs-unissued AUC is 0.350, under the 0.5 of chance; the constant-multiple key's is 0.378). The production key's AUC is 0.569 [0.441, 0.640] — the only key clearly on the right side of chance — with its edge in the broad middle (median percentile 0.425, where the percentile is rank ÷ pool size, rank 1 at the top, so smaller is better) rather than at the top: its recall@50 is 0.194, at the random level, not above it. The registered sentence in the verdict above is unchanged and still governs: **the backtest shows no significant advantage over pure TVL** on the comparison that was registered in advance.
